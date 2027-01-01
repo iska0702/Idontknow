@@ -99,6 +99,12 @@ int main(int argc,char** argv){try{
         std::cout<<"straight yaw="<<yaw<<" lateral="<<drift<<" distance="<<(pose.p-start).dot(forward)<<"\n";
         Check(std::abs(drift)<.05f&&std::abs(heading.dot(side))<.001f,"Zero steering generates lateral drift");
     }
+    for(int launch=0;launch<6;++launch){
+        // Tiny differences at standstill must not make the differential hold the car back.
+        Car car(world,1.5f+launch*.1f);car.Settle();car.motion.throttle=1;car.motion.steer=(launch%3)*.35f;
+        for(int i=0;i<120;++i)car.Tick();
+        Check(car.motion.speed>7,"Wheels fought each other during launch");
+    }
     auto dry=Measure(world,1.f/60,0);auto wet=Measure(world,1.f/60,1);auto faster=Measure(world,1.f/120,0);
     std::cout<<"metrics dry "<<dry.time100<<","<<dry.stopDistance<<","<<dry.distance5<<" wet "<<wet.time100<<","<<wet.stopDistance<<","<<wet.distance5<<" 120Hz "<<faster.time100<<","<<faster.stopDistance<<","<<faster.distance5<<"\n";
     Check(wet.stopDistance>dry.stopDistance*1.1f,"Wet surface did not reduce braking grip");

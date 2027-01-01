@@ -63,3 +63,40 @@ been added to the raster specular environment and DXR sky-miss fallback as a
 bright circular patch, independently of the direct-light BRDF. The path tracer
 also excludes that analytic disk after the primary camera ray. Primary sky
 visibility and direct lighting keep their normal solar/lunar representation.
+
+## Cloud layers
+
+`shaders/cloud_march.hlsl` draws three layers over a curved ground:
+
+| Layer | Altitude | Clouds | Setting |
+|---|---|---|---|
+| Low | 950-2850 m, 620-3400 m in a storm | small cumulus to tall congestus, closing into a storm deck | Cloud Density |
+| Middle | 3900-4350 m | altocumulus rows and sheets | Middle clouds (altocumulus) |
+| High | 8200 m | wind-combed cirrus | High clouds (cirrus) |
+
+Coverage and height of the low clouds change from place to place, so one sky mixes
+flat and tall clouds. The settings of the upper layers are saved in the level as
+`CLOUD_LAYERS middle high`. Cloud Density 0 switches off all three layers.
+
+All shapes come from one tileable 128^3 noise texture that `src/Renderer/CloudNoise.h`
+generates at start-up. Surface, DXR and fog shadows sample the same low clouds
+without their finest detail. The middle and high layers cast no shadows.
+
+This replaces the single cloud slab and the altitudes described above.
+
+At night only the clouds around the moon glow softly; the others stay dark.
+"Moonlit cloud radius" sets the size of the glowing area; it no longer hides the
+clouds outside it. Without a moon, starlight and twilight keep them faintly visible.
+
+## Sun and moon discs
+
+With clouds on, `mboit_resolve.hlsl` draws the discs, covered by the real cloud
+density without distance haze, so they show only through gaps and thin edges.
+Without clouds `skybox.hlsl` draws them. Sizes are in `celestial_common.hlsl`.
+
+## Moonlight on the scene
+
+`Renderer::UpdateKeyLight` picks the light that shines on surfaces and casts the
+directional shadows: the sun until it sets, then the moon. Raster, DXR, fog and rain
+use this key light, while the sky and its ambient light still follow the sun. Moon
+intensity scales the direct light and the faint night ambient; cloud shadows apply to both.

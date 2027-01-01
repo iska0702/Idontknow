@@ -73,6 +73,8 @@ private:
     void DrawBreadcrumbs();
     void DrawToolbar(Renderer* renderer, Camera* camera);
     void DrawTranscodingModal();
+    void DrawDeleteModal();
+    void PollTranscoding();
 
     AssetType DetectAssetType(const std::filesystem::path& path) const;
     std::string FormatBytes(uintmax_t bytes) const;
@@ -98,12 +100,18 @@ private:
     float m_thumbnailSize = 84.0f;
     float m_padding = 12.0f;
 
+    // Asset waiting for the user's confirmation before it goes to the Recycle Bin
+    std::filesystem::path m_deletePath;
+    bool m_openDeleteModal = false;
+
     // Status notification
     std::string m_statusMessage;
     float m_statusTimer = 0.0f;
     bool m_statusIsError = false;
 
     // Video Transcoding State
+    struct TranscodeJob; // Shared with the worker thread, guarded by its own mutex
+    std::shared_ptr<TranscodeJob> m_transcodeJob;
     bool m_isTranscoding = false;
     bool m_showTranscodingModal = false;
     std::string m_transcodeLogs;

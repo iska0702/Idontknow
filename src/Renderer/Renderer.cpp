@@ -5,6 +5,7 @@
 #include "Debug/Profiler.h"
 #include "VFX/ParticleSystem.h"
 #include "DxrTransform.h"
+#include "CloudNoise.h"
 #include "ShadowCulling.h"
 #include "Common/SceneLighting.h"
 #include "Core/DiagnosticPaths.h"
@@ -34,11 +35,18 @@ static bool s_frameSynchronized=false;
 #include <sstream>
 #include <algorithm>
 #include <limits>
+#include <cfloat>
+#include <map>
+#include <tuple>
+#include "../../ThirdParty/Libraries/meshoptimizer/meshoptimizer.h"
+#include "../../ThirdParty/NVIDIA/streamline-sdk-v2.14.1/external/nvapi/nvapi.h"
+#include "../../ThirdParty/NVIDIA/streamline-sdk-v2.14.1/external/nvapi/nvShaderExtnEnums.h"
 #include <iomanip>
 #include <atomic>
 #include <vector>
 #include <unordered_set>
 #include <mutex>
+#include <future>
 
 #ifndef D3D12_TIGHT_ALIGNMENT_MIN_COMMITTED_RESOURCE_ALIGNMENT
 #define D3D12_TIGHT_ALIGNMENT_MIN_COMMITTED_RESOURCE_ALIGNMENT 65536
@@ -299,6 +307,9 @@ ComPtr<ID3D12Resource> Renderer::CreateBuffer(uint64_t size, D3D12_RESOURCE_FLAG
     return resource;
 }
 
+static bool BackendArgument(const wchar_t* option);
+#include "RTXMegaGeometry.inl"
+
 void Renderer::CreateBLAS() {
     if(!m_dxrDevice||!m_dxrCommandList)return;
     D3D12_HEAP_PROPERTIES defaultHeap = {};
@@ -330,8 +341,23 @@ void Renderer::CreateBLAS() {
     }
 
     for (auto& model : m_dynamicModels) {
-        if (model.blas) continue;
         if (model.indexCount == 0 || !model.vertexBuffer || !model.indexBuffer) continue;
+
+        if (m_megaGeometryEnabled && m_megaGeometryAvailable && model.streamedGeometry && !model.megaBuildAttempted) {
+            model.megaBuildAttempted=true;
+            TryBuildMegaGeometry(model);
+        }
+        if (m_megaGeometryEnabled && m_megaGeometryAvailable && m_megaGeometryShadingAvailable &&
+            model.megaBlas && model.megaHitIndices && !IsVirtualTexturingIntegrated()) {
+            // The clustered BLAS now supplies primary, secondary and shadow rays.
+            // Keep a conventional BLAS only when a separate consumer needs it.
+            if(model.blas) m_retiredResources.push_back(model.blas);
+            if(model.blasScratch) m_retiredResources.push_back(model.blasScratch);
+            model.blas.Reset();
+            model.blasScratch.Reset();
+            continue;
+        }
+        if (model.blas) continue;
 
         D3D12_RAYTRACING_GEOMETRY_DESC geomDesc = {};
         geomDesc.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
@@ -368,6 +394,16 @@ void Renderer::BuildBLASForGeometry(const D3D12_RAYTRACING_GEOMETRY_DESC& geomDe
     blas = CreateBuffer(info.ResultDataMaxSizeInBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, defaultHeap);
     scratch = CreateBuffer(info.ScratchDataSizeInBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, defaultHeap);
 
+    if (!blas || !scratch) {
+        static bool warned = false;
+        if (!warned) { LOG("DXR: not enough video memory for a model; it is skipped in ray tracing"); warned = true; }
+        if (blas) m_retiredResources.push_back(blas);
+        if (scratch) m_retiredResources.push_back(scratch);
+        blas.Reset();
+        scratch.Reset();
+        return;
+    }
+
     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC buildDesc = {};
     buildDesc.Inputs = inputs;
     buildDesc.DestAccelerationStructureData = blas->GetGPUVirtualAddress();
@@ -381,6 +417,31 @@ void Renderer::BuildBLASForGeometry(const D3D12_RAYTRACING_GEOMETRY_DESC& geomDe
     m_commandList->ResourceBarrier(1, &uavBarrier);
 }
 
+// Cloud noise (t0 and s0 in space9, see shaders/cloud_common.hlsl) is shared by every
+// pass that draws clouds or their shadows.
+static constexpr UINT CloudNoiseSrvIndex = 8193;
+static const D3D12_DESCRIPTOR_RANGE1 s_cloudNoiseRange = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 9, D3D12_DESCRIPTOR_RANGE_FLAG_NONE, 0};
+static const D3D12_DESCRIPTOR_RANGE s_cloudNoiseRangeV10 = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 9, 0};
+
+static D3D12_ROOT_PARAMETER1 CloudNoiseParameter() {
+    D3D12_ROOT_PARAMETER1 parameter = {};
+    parameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    parameter.DescriptorTable = {1, &s_cloudNoiseRange};
+    parameter.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    return parameter;
+}
+
+static D3D12_STATIC_SAMPLER_DESC CloudNoiseSampler() {
+    D3D12_STATIC_SAMPLER_DESC sampler = {};
+    sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+    sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+    sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+    sampler.MaxLOD = D3D12_FLOAT32_MAX;
+    sampler.RegisterSpace = 9;
+    sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    return sampler;
+}
+
 static uint64_t GIHistoryHash(const void* data, size_t size, uint64_t hash=14695981039346656037ULL) {
     const auto* bytes=static_cast<const unsigned char*>(data);
     for(size_t i=0;i<size;++i){hash^=bytes[i];hash*=1099511628211ULL;}
@@ -392,6 +453,8 @@ void Renderer::CreateTLAS() {
 
     // Ensure all models have BLAS built before generating TLAS instances
     CreateBLAS();
+    m_megaGeometryFullInstances=0;
+    m_megaGeometryShadowOnlyInstances=0;
 
     D3D12_HEAP_PROPERTIES defaultHeap = {};
     defaultHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -413,7 +476,7 @@ void Renderer::CreateTLAS() {
         XMStoreFloat4x4(&m_models[i].worldMatrix, transform);
         EngineRender::StoreDxrTransform(desc.Transform, transform);
         desc.InstanceID = (UINT)i;
-        desc.InstanceMask = 0xFF;
+        desc.InstanceMask = 0x07;
         desc.InstanceContributionToHitGroupIndex = 0;
         desc.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_NONE;
         desc.AccelerationStructure = m_models[i].blas->GetGPUVirtualAddress();
@@ -426,7 +489,7 @@ void Renderer::CreateTLAS() {
         if (!warned) { LOG("DXR: dynamic geometry exceeds the 2048-object descriptor limit"); warned=true; }
     }
     for (size_t i = 0; i < m_dynamicModels.size() && i < 2048; ++i) {
-        if (!m_dynamicModels[i].blas || !m_hlodVisibility.Visible(m_dynamicModels[i].visible, m_dynamicModels[i].hlod)) continue;
+        if ((!m_dynamicModels[i].blas && !m_dynamicModels[i].megaBlas) || !m_hlodVisibility.Visible(m_dynamicModels[i].visible, m_dynamicModels[i].hlod)) continue;
         D3D12_RAYTRACING_INSTANCE_DESC desc = {};
         XMMATRIX mScale = XMMatrixScaling(m_dynamicModels[i].scale.x, m_dynamicModels[i].scale.y, m_dynamicModels[i].scale.z);
         XMMATRIX mRot = XMMatrixRotationRollPitchYaw(XMConvertToRadians(m_dynamicModels[i].rotation.x), 
@@ -437,25 +500,48 @@ void Renderer::CreateTLAS() {
         XMStoreFloat4x4(&m_dynamicModels[i].worldMatrix, transform);
         EngineRender::StoreDxrTransform(desc.Transform, transform);
         desc.InstanceID = (UINT)(m_models.size() + i);
-        desc.InstanceMask = 0xFF;
+        desc.InstanceMask = 0x07;
         desc.InstanceContributionToHitGroupIndex = 0;
         desc.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_NONE;
-        desc.AccelerationStructure = m_dynamicModels[i].blas->GetGPUVirtualAddress();
-        instanceDescs.push_back(desc);
+        const auto& model=m_dynamicModels[i];
+        const bool clustered=m_megaGeometryEnabled && m_megaGeometryAvailable && model.megaBlas;
+        const bool clusteredShading=clustered && m_megaGeometryShadingAvailable && model.megaHitIndices;
+        if(model.blas) {
+            desc.AccelerationStructure=model.blas->GetGPUVirtualAddress();
+            desc.InstanceMask=clusteredShading ? 0x04 : clustered ? 0x05 : 0x07;
+            instanceDescs.push_back(desc);
+        }
+        if(clustered) {
+            if(clusteredShading) ++m_megaGeometryFullInstances;
+            else ++m_megaGeometryShadowOnlyInstances;
+            desc.AccelerationStructure=model.megaBlas->GetGPUVirtualAddress();
+            desc.InstanceMask=clusteredShading ? 0x03 : 0x02;
+            instanceDescs.push_back(desc);
+        }
     }
 
-    if (instanceDescs.empty()) return;
+    // An empty scene still needs a fresh, empty TLAS: the previous one refers to
+    // models whose acceleration structures have already been released.
+    const auto dropTlas = [&] {
+        static bool warned = false;
+        if (!warned) { LOG("DXR: not enough video memory for the scene; ray tracing is paused"); warned = true; }
+        if (m_tlas) m_retiredResources.push_back(m_tlas);
+        m_tlas.Reset();
+    };
 
     UINT64 bufferSize = instanceDescs.size() * sizeof(D3D12_RAYTRACING_INSTANCE_DESC);
-    const auto signature=GIHistoryHash(instanceDescs.data(),static_cast<size_t>(bufferSize));
+    // Addresses change with every LOD switch and do not affect lighting history.
+    auto signatureDescs = instanceDescs;
+    for (auto& desc : signatureDescs) desc.AccelerationStructure = 0;
+    const auto signature=GIHistoryHash(signatureDescs.data(),static_cast<size_t>(bufferSize));
     if(signature!=m_giInstanceSignature){m_giHistoryValid=false;m_giInstanceSignature=signature;}
-    if (!m_instanceDescs || m_instanceDescs->GetDesc().Width < bufferSize) {
-        if (m_instanceDescs) m_retiredResources.push_back(m_instanceDescs);
-        m_instanceDescs = CreateBuffer(bufferSize, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ, uploadHeap);
-    }
-
-    void* pData;
-    if (SUCCEEDED(m_instanceDescs->Map(0, nullptr, &pData))) {
+    if (bufferSize) {
+        if (!m_instanceDescs || m_instanceDescs->GetDesc().Width < bufferSize) {
+            if (m_instanceDescs) m_retiredResources.push_back(m_instanceDescs);
+            m_instanceDescs = CreateBuffer(bufferSize, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ, uploadHeap);
+        }
+        void* pData = nullptr;
+        if (!m_instanceDescs || FAILED(m_instanceDescs->Map(0, nullptr, &pData))) { dropTlas(); return; }
         memcpy(pData, instanceDescs.data(), bufferSize);
         m_instanceDescs->Unmap(0, nullptr);
     }
@@ -463,7 +549,7 @@ void Renderer::CreateTLAS() {
     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS inputs = {};
     inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
     inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
-    inputs.InstanceDescs = m_instanceDescs->GetGPUVirtualAddress();
+    inputs.InstanceDescs = bufferSize ? m_instanceDescs->GetGPUVirtualAddress() : 0;
     inputs.NumDescs = (UINT)instanceDescs.size();
     inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
 
@@ -473,11 +559,13 @@ void Renderer::CreateTLAS() {
     if (!m_tlas || m_tlas->GetDesc().Width < info.ResultDataMaxSizeInBytes) {
         if (m_tlas) m_retiredResources.push_back(m_tlas);
         m_tlas = CreateBuffer(info.ResultDataMaxSizeInBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, defaultHeap);
+        if (!m_tlas) { dropTlas(); return; }
         m_tlas->SetName(L"TLAS");
     }
     if (!m_tlasScratch || m_tlasScratch->GetDesc().Width < info.ScratchDataSizeInBytes) {
         if (m_tlasScratch) m_retiredResources.push_back(m_tlasScratch);
         m_tlasScratch = CreateBuffer(info.ScratchDataSizeInBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, defaultHeap);
+        if (!m_tlasScratch) { dropTlas(); return; }
         m_tlasScratch->SetName(L"TLASScratch");
     }
 
@@ -550,7 +638,7 @@ void Renderer::CreateRayTracingOutputResource() {
 
 void Renderer::CreateRayTracingPipeline() {
     if(!m_dxrDevice)return;
-    D3D12_ROOT_PARAMETER1 rootParams[14]{};
+    D3D12_ROOT_PARAMETER1 rootParams[16]{};
 
     rootParams[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
     rootParams[0].Descriptor.ShaderRegister = 0;
@@ -643,16 +731,24 @@ void Renderer::CreateRayTracingPipeline() {
     D3D12_DESCRIPTOR_RANGE1 dynamicIndexRange=dynamicVertexRange;dynamicIndexRange.RegisterSpace=3;
     rootParams[12].ParameterType=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;rootParams[12].DescriptorTable={1,&dynamicVertexRange};rootParams[12].ShaderVisibility=D3D12_SHADER_VISIBILITY_ALL;
     rootParams[13].ParameterType=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;rootParams[13].DescriptorTable={1,&dynamicIndexRange};rootParams[13].ShaderVisibility=D3D12_SHADER_VISIBILITY_ALL;
+    D3D12_DESCRIPTOR_RANGE1 nvRange=uavRange;nvRange.BaseShaderRegister=1000;
+    rootParams[14].ParameterType=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    rootParams[14].DescriptorTable={1,&nvRange};
+    rootParams[14].ShaderVisibility=D3D12_SHADER_VISIBILITY_ALL;
+    rootParams[15]=CloudNoiseParameter();
+    static const D3D12_STATIC_SAMPLER_DESC noiseSampler=CloudNoiseSampler();
     D3D12_VERSIONED_ROOT_SIGNATURE_DESC rsDesc = {};
     rsDesc.Version = m_highestRootSignatureVersion;
     if (m_highestRootSignatureVersion == D3D_ROOT_SIGNATURE_VERSION_1_1) {
-        rsDesc.Desc_1_1.NumParameters = 14;
+        rsDesc.Desc_1_1.NumParameters = 16;
         rsDesc.Desc_1_1.pParameters = rootParams;
+        rsDesc.Desc_1_1.NumStaticSamplers = 1;
+        rsDesc.Desc_1_1.pStaticSamplers = &noiseSampler;
         rsDesc.Desc_1_1.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
     } else {
-        static D3D12_ROOT_PARAMETER rootParamsV10[14];
-        static D3D12_DESCRIPTOR_RANGE rangesV10[14][1];
-        for(int i=0; i<14; ++i) {
+        static D3D12_ROOT_PARAMETER rootParamsV10[16];
+        static D3D12_DESCRIPTOR_RANGE rangesV10[16][1];
+        for(UINT i=0; i<16; ++i) {
             rootParamsV10[i].ParameterType = rootParams[i].ParameterType;
             rootParamsV10[i].ShaderVisibility = rootParams[i].ShaderVisibility;
             if(rootParams[i].ParameterType == D3D12_ROOT_PARAMETER_TYPE_CBV ||
@@ -670,16 +766,24 @@ void Renderer::CreateRayTracingPipeline() {
                 rootParamsV10[i].DescriptorTable.pDescriptorRanges = rangesV10[i];
             }
         }
-        rsDesc.Desc_1_0.NumParameters = 14;
+        rsDesc.Desc_1_0.NumParameters = 16;
         rsDesc.Desc_1_0.pParameters = rootParamsV10;
+        rsDesc.Desc_1_0.NumStaticSamplers = 1;
+        rsDesc.Desc_1_0.pStaticSamplers = &noiseSampler;
         rsDesc.Desc_1_0.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
     }
 
     if (FAILED(CreateRootSignature(&rsDesc, &m_dxrGlobalRootSignature))) {
         LOG("Failed to create DXR Global Root Signature");
+        return;
     }
 
-    ComPtr<IDxcBlob> raytracingShader = CompileShaderDXC(L"Contents/shaders/raytracing.hlsl", L"", L"lib_6_3");
+    ComPtr<IDxcBlob> raytracingShader;
+    if(m_megaGeometryShadingAvailable) {
+        raytracingShader=CompileShaderDXC(L"Contents/shaders/raytracing_mega.hlsl",L"",L"lib_6_5");
+        if(!raytracingShader) {m_megaGeometryShadingAvailable=false;m_rtSceneDirty=true;}
+    }
+    if(!raytracingShader) raytracingShader=CompileShaderDXC(L"Contents/shaders/raytracing.hlsl",L"",L"lib_6_5");
     if (!raytracingShader) return;
 
     D3D12_STATE_SUBOBJECT subobjects[10];
@@ -740,7 +844,47 @@ void Renderer::CreateRayTracingPipeline() {
     pipeDesc.NumSubobjects = subobjectCount;
     pipeDesc.pSubobjects = subobjects;
 
-    HRESULT hr = m_dxrDevice->CreateStateObject(&pipeDesc, IID_PPV_ARGS(&m_dxrStateObject));
+    NVAPI_D3D12_SET_CREATE_PIPELINE_STATE_OPTIONS_PARAMS clusterOptions{};
+    clusterOptions.version=NVAPI_D3D12_SET_CREATE_PIPELINE_STATE_OPTIONS_PARAMS_VER;
+    clusterOptions.flags=NVAPI_D3D12_PIPELINE_CREATION_STATE_FLAGS_ENABLE_CLUSTER_SUPPORT;
+    bool clusterPipeline=false;
+    if(m_megaGeometryAvailable) {
+        const auto status=NvAPI_D3D12_SetCreatePipelineStateOptions(m_megaNativeDevice.Get(),&clusterOptions);
+        clusterPipeline=status==NVAPI_OK;
+        LOG("RTX Mega Geometry: pipeline cluster support status="<<int(status));
+        if(!clusterPipeline) {
+            m_megaGeometryAvailable=false;
+            m_megaGeometryShadingAvailable=false;
+            m_rtSceneDirty=true;
+            raytracingShader=CompileShaderDXC(L"Contents/shaders/raytracing.hlsl",L"",L"lib_6_5");
+            if(!raytracingShader) return;
+            dxilLibDesc.DXILLibrary={raytracingShader->GetBufferPointer(),raytracingShader->GetBufferSize()};
+        }
+    }
+    HRESULT hr=E_FAIL;
+    if(m_megaGeometryShadingAvailable) {
+        const auto status=NvAPI_D3D12_SetNvShaderExtnSlotSpaceLocalThread(m_megaNativeDevice.Get(),1000,0);
+        if(status==NVAPI_OK) {
+            hr=m_megaNativeDevice->CreateStateObject(&pipeDesc,IID_PPV_ARGS(&m_dxrStateObject));
+            NvAPI_D3D12_SetNvShaderExtnSlotSpaceLocalThread(m_megaNativeDevice.Get(),UINT_MAX,0);
+        }
+        if(FAILED(hr)) {
+            LOG("RTXMG shading pipeline unavailable: NVAPI="<<int(status)<<" HRESULT="<<std::hex<<hr);
+            m_megaGeometryShadingAvailable=false;
+            m_rtSceneDirty=true;
+            raytracingShader=CompileShaderDXC(L"Contents/shaders/raytracing.hlsl",L"",L"lib_6_5");
+            if(raytracingShader) dxilLibDesc.DXILLibrary={raytracingShader->GetBufferPointer(),raytracingShader->GetBufferSize()};
+        }
+    }
+    if(!m_megaGeometryShadingAvailable && raytracingShader) {
+        auto* device=clusterPipeline ? m_megaNativeDevice.Get() : m_dxrDevice.Get();
+        hr=device->CreateStateObject(&pipeDesc,IID_PPV_ARGS(&m_dxrStateObject));
+    }
+    if(clusterPipeline) {
+        clusterOptions.flags=NVAPI_D3D12_PIPELINE_CREATION_STATE_FLAGS_NONE;
+        NvAPI_D3D12_SetCreatePipelineStateOptions(m_megaNativeDevice.Get(),&clusterOptions);
+    }
+    LOG("RTX Mega Geometry: shading pipeline="<<m_megaGeometryShadingAvailable);
     if (FAILED(hr)) {
         LOG("ERROR: RTPSO creation failed: 0x"<<std::hex<<hr);
         std::ofstream logFile(EngineDiagnostics::Directory()/"renderer_error.log", std::ios::app);
@@ -833,6 +977,8 @@ void Renderer::RebuildRaytracingScene() {
         model.blasScratch.Reset();
     }
 
+    // Real geometry changes (import, deletion, reimport) do invalidate GI history.
+    m_giHistoryValid = false;
     CreateBLAS();
     CreateTLAS();
     m_rtSceneDirty = false;
@@ -859,7 +1005,10 @@ void Renderer::DoRayTracing() {
     auto dynamicIndices=m_mainDescHeap->GetGPUDescriptorHandleForHeapStart();dynamicIndices.ptr+=UINT64(6144)*m_cbvSrvDescriptorSize;
     m_commandList->SetComputeRootDescriptorTable(12,dynamicVertices);
     m_commandList->SetComputeRootDescriptorTable(13,dynamicIndices);
-
+    auto nvHandle=m_mainDescHeap->GetGPUDescriptorHandleForHeapStart();
+    nvHandle.ptr+=UINT64(8192)*m_cbvSrvDescriptorSize;
+    m_commandList->SetComputeRootDescriptorTable(14,nvHandle);
+    m_commandList->SetComputeRootDescriptorTable(15,CloudNoiseTable());
     m_commandList->SetComputeRootShaderResourceView(0, m_tlas->GetGPUVirtualAddress());
     
     D3D12_GPU_DESCRIPTOR_HANDLE uavHandle = m_mainDescHeap->GetGPUDescriptorHandleForHeapStart();
@@ -904,6 +1053,8 @@ void Renderer::DoRayTracing() {
     m_rtConstants.cameraForward.z-=m_camera->GetJitterX()*m_rtConstants.cameraRight.z+m_camera->GetJitterY()*m_rtConstants.cameraUp.z;
     m_rtConstants.lightDir = XMFLOAT4(m_constantBufferData.lightDir.x, m_constantBufferData.lightDir.y, m_constantBufferData.lightDir.z, 0.0f);
     m_rtConstants.lightColor = XMFLOAT4(m_constantBufferData.lightColor.x, m_constantBufferData.lightColor.y, m_constantBufferData.lightColor.z, 1.0f);
+    m_rtConstants.keyLightDir = m_constantBufferData.keyLightDir;
+    m_rtConstants.keyLightColor = m_constantBufferData.keyLightColor;
     m_rtConstants.shadowsEnabled = m_rtShadowsEnabled ? 1 : 0;
     m_rtConstants.reflectionsEnabled = m_rtReflectionsEnabled ? 1 : 0;
     m_rtConstants.pathTracingEnabled = m_pathTracingEnabled ? 1 : 0;
@@ -972,8 +1123,9 @@ void Renderer::DoRayTracing() {
             D3D12_SHADER_RESOURCE_VIEW_DESC vertices={};vertices.ViewDimension=D3D12_SRV_DIMENSION_BUFFER;vertices.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;vertices.Format=DXGI_FORMAT_UNKNOWN;vertices.Buffer.NumElements=static_cast<UINT>(model.vertexBuffer->GetDesc().Width/sizeof(Renderer::Vertex));vertices.Buffer.StructureByteStride=sizeof(Renderer::Vertex);
             m_device->CreateShaderResourceView(model.vertexBuffer.Get(),&vertices,cpu);
             cpu=m_mainDescHeap->GetCPUDescriptorHandleForHeapStart();cpu.ptr+=UINT64(6144+dynamicIndex)*m_cbvSrvDescriptorSize;
-            D3D12_SHADER_RESOURCE_VIEW_DESC indices={};indices.ViewDimension=D3D12_SRV_DIMENSION_BUFFER;indices.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;indices.Format=DXGI_FORMAT_R32_TYPELESS;indices.Buffer.NumElements=static_cast<UINT>(model.indexBuffer->GetDesc().Width/4);indices.Buffer.Flags=D3D12_BUFFER_SRV_FLAG_RAW;
-            m_device->CreateShaderResourceView(model.indexBuffer.Get(),&indices,cpu);
+            D3D12_SHADER_RESOURCE_VIEW_DESC indices={};indices.ViewDimension=D3D12_SRV_DIMENSION_BUFFER;indices.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;indices.Format=DXGI_FORMAT_R32_TYPELESS;auto* shadingIndices=(m_megaGeometryEnabled && m_megaGeometryAvailable && m_megaGeometryShadingAvailable && model.megaHitIndices) ? model.megaHitIndices.Get() : model.indexBuffer.Get();
+            indices.Buffer.NumElements=static_cast<UINT>(shadingIndices->GetDesc().Width/4);indices.Buffer.Flags=D3D12_BUFFER_SRV_FLAG_RAW;
+            m_device->CreateShaderResourceView(shadingIndices,&indices,cpu);
         }
         md.albedoIndex = getMatIndex(model.material.albedoMap ? model.material.albedoMap : model.albedoMap, model.albedoIndex);
         if (md.albedoIndex == 0 && model.texture && model.texture->GetState() == TextureState::Ready) {
@@ -983,8 +1135,9 @@ void Renderer::DoRayTracing() {
         md.rmaIndex = getMatIndex(model.material.rmaMap ? model.material.rmaMap : model.rmaMap, model.rmaIndex);
         md.aoIndex = getMatIndex(model.material.aoMap, model.aoIndex);
         md.emissiveIndex = getMatIndex(model.material.emissiveMap, model.emissiveIndex);
-        md.indexFormat = 1;
-        md.startIndexLocation = 0;
+        const bool clusteredShading=m_megaGeometryEnabled && m_megaGeometryAvailable && m_megaGeometryShadingAvailable && model.megaHitIndices;
+        md.indexFormat = clusteredShading ? 2u : 1u;
+        md.startIndexLocation = clusteredShading && IsVirtualTexturingIntegrated() ? model.indexCount : 0u;
         md.baseVertexLocation = 0;
         md.albedo = model.material.albedo;
         md.roughness = model.material.roughness;
@@ -1001,8 +1154,14 @@ void Renderer::DoRayTracing() {
         if (!m_rtMaterialBuffer || m_rtMaterialBuffer->GetDesc().Width < bufferSize) {
             D3D12_HEAP_PROPERTIES uploadHeap = {};
             uploadHeap.Type = D3D12_HEAP_TYPE_UPLOAD;
+            m_pRtMaterialDataBegin = nullptr;
             m_rtMaterialBuffer = CreateBuffer(bufferSize, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ, uploadHeap);
-            m_rtMaterialBuffer->Map(0, nullptr, &m_pRtMaterialDataBegin);
+            if (!m_rtMaterialBuffer || FAILED(m_rtMaterialBuffer->Map(0, nullptr, &m_pRtMaterialDataBegin))) {
+                m_rtMaterialBuffer.Reset();
+                m_pRtMaterialDataBegin = nullptr;
+                LOG("DXR: not enough memory for material data; ray tracing skipped for this frame");
+                return;
+            }
         }
         if (m_pRtMaterialDataBegin) {
             memcpy(m_pRtMaterialDataBegin, m_rtMaterialData.data(), bufferSize);
@@ -1048,6 +1207,7 @@ void Renderer::DoRayTracing() {
 
     uint64_t lightingSignature=GIHistoryHash(m_rtMaterialData.data(),m_rtMaterialData.size()*sizeof(MaterialData));
     lightingSignature=GIHistoryHash(&m_rtConstants.lightDir,2*sizeof(XMFLOAT4),lightingSignature);
+    lightingSignature=GIHistoryHash(&m_rtConstants.keyLightDir,2*sizeof(XMFLOAT4),lightingSignature);
     lightingSignature=GIHistoryHash(&m_rtConstants.shadowsEnabled,2*sizeof(int),lightingSignature);
     lightingSignature=GIHistoryHash(&m_rtConstants.cloudDensity,sizeof(float),lightingSignature);
     lightingSignature=GIHistoryHash(&m_rtConstants.pad1,sizeof(float),lightingSignature);
@@ -1132,6 +1292,28 @@ Renderer::~Renderer() {
     Destroy();
 }
 
+// Picks the light that shines on the scene and casts directional shadows: the sun
+// until it sets, then the moon. Matches celestial_common.hlsl.
+void Renderer::UpdateKeyLight(float lightningFlash) {
+    const XMFLOAT3 sun = m_constantBufferData.lightDir, color = m_constantBufferData.lightColor;
+    const auto smooth = [](float low, float high, float value) {
+        const float t = (std::clamp)((value - low) / (high - low), 0.f, 1.f);
+        return t * t * (3.f - 2.f * t);
+    };
+    constexpr float moonrise = .015f;
+    if (sun.y <= moonrise) {
+        const float above = lightningFlash > .01f ? 1.f : 1.f - smooth(-.02f, moonrise, sun.y);
+        m_constantBufferData.keyLightDir = XMFLOAT4(sun.x, sun.y, sun.z, 0.f);
+        m_constantBufferData.keyLightColor = XMFLOAT4(color.x * above, color.y * above, color.z * above, 0.f);
+        return;
+    }
+    const float moonlight = smooth(moonrise, .17f, sun.y) * m_moonIntensity;
+    const XMVECTOR incoming = XMVector3Normalize(XMVectorSet(-sun.x, -(std::max)(.18f, sun.y), -sun.z, 0.f));
+    XMStoreFloat4(&m_constantBufferData.keyLightDir, incoming);
+    m_constantBufferData.keyLightColor = XMFLOAT4(.24f * moonlight + lightningFlash * 3.5f,
+        .30f * moonlight + lightningFlash * 4.f, .43f * moonlight + lightningFlash * 4.5f, moonlight);
+}
+
 void Renderer::UpdateSunFromAngles() {
     float azRad = XMConvertToRadians(m_sunAzimuth);
     float elRad = XMConvertToRadians(m_sunElevation);
@@ -1184,58 +1366,6 @@ void Renderer::UpdateSunFromAngles() {
     m_skyColor.z = nightSky.z * nightFactor + daySky.z * dayFactor + sunsetSky.z * sunsetFactor * 0.7f + twilightSky.z * twilightFactor * 0.5f;
 }
 
-void Renderer::GetHardwareAdapter(IDXGIFactory4* pFactory, IDXGIAdapter1** ppAdapter, bool requestHighPerformanceAdapter) {
-    *ppAdapter = nullptr;
-    ComPtr<IDXGIAdapter1> adapter;
-    ComPtr<IDXGIFactory6> factory6;
-    bool found = false;
-
-    if (SUCCEEDED(pFactory->QueryInterface(IID_PPV_ARGS(&factory6)))) {
-        for (UINT adapterIndex = 0;
-             SUCCEEDED(factory6->EnumAdapterByGpuPreference(
-                 adapterIndex,
-                 requestHighPerformanceAdapter == true ? DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE : DXGI_GPU_PREFERENCE_UNSPECIFIED,
-                 IID_PPV_ARGS(&adapter)));
-             ++adapterIndex) {
-            DXGI_ADAPTER_DESC1 desc;
-            adapter->GetDesc1(&desc);
-
-            if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) {
-                adapter.Reset();
-                continue;
-            }
-
-            if (SUCCEEDED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device), nullptr))) {
-                found = true;
-                break;
-            }
-            adapter.Reset();
-        }
-    }
-
-    if (!found) {
-        for (UINT adapterIndex = 0; SUCCEEDED(pFactory->EnumAdapters1(adapterIndex, &adapter)); ++adapterIndex) {
-            DXGI_ADAPTER_DESC1 desc;
-            adapter->GetDesc1(&desc);
-
-            if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) {
-                adapter.Reset();
-                continue;
-            }
-
-            if (SUCCEEDED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device), nullptr))) {
-                found = true;
-                break;
-            }
-            adapter.Reset();
-        }
-    }
-
-    if (found) {
-        *ppAdapter = adapter.Detach();
-    }
-}
-
 #include "RenderBackend.inl"
 #include "Tessellation.inl"
 
@@ -1255,7 +1385,9 @@ bool Renderer::Initialize(HWND hwnd, Camera* camera) {
     m_heapPropsUpload = {};
     m_heapPropsUpload.Type = D3D12_HEAP_TYPE_UPLOAD;
 
-    {
+    // The debug layer is optional. Enabling it for every launch can conflict
+    // with injected graphics SDKs or an incomplete Graphics Tools installation.
+    if (BackendArgument(L"--d3d12-debug")) {
         ComPtr<ID3D12Debug> debugController;
         if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debugController)))) {
             debugController->EnableDebugLayer();
@@ -1263,31 +1395,67 @@ bool Renderer::Initialize(HWND hwnd, Camera* camera) {
         }
     }
 
-    ComPtr<IDXGIFactory4> factory;
-    if (FAILED(CreateDXGIFactory2(dxgiFactoryFlags, IID_PPV_ARGS(&factory)))) {
+    auto createFactory = [&]() {
+        m_dxgiFactory.Reset();
+        HRESULT hr = CreateDXGIFactory2(dxgiFactoryFlags, IID_PPV_ARGS(&m_dxgiFactory));
+        if (FAILED(hr) && dxgiFactoryFlags)
+            hr = CreateDXGIFactory2(0, IID_PPV_ARGS(&m_dxgiFactory));
+        return hr;
+    };
+    if (FAILED(createFactory())) {
         LOG("CreateDXGIFactory2 failed");
         return false;
     }
-    m_dxgiFactory = factory;
-
     ComPtr<IDXGIFactory5> factory5;
-    if (SUCCEEDED(factory.As(&factory5))) {
+    if (SUCCEEDED(m_dxgiFactory.As(&factory5))) {
         BOOL allowTearing = FALSE;
-        if (SUCCEEDED(factory5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &allowTearing, sizeof(allowTearing)))) {
+        if (SUCCEEDED(factory5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &allowTearing, sizeof(allowTearing))))
             m_tearingSupported = (allowTearing == TRUE);
-            LOG("DXGI Tearing Support: " << (m_tearingSupported ? "YES" : "NO"));
+    }
+
+    using CreateDeviceFn = HRESULT (WINAPI*)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
+    auto createDevice = [&](CreateDeviceFn create) {
+        auto attempt = [&](IDXGIAdapter1* adapter) {
+            ComPtr<ID3D12Device> base;
+            HRESULT hr = create(adapter, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&base));
+            if (SUCCEEDED(hr)) hr = base.As(&m_device);
+            if (FAILED(hr)) LOG("D3D12 device creation HRESULT=0x" << std::hex << static_cast<unsigned long>(hr));
+            return SUCCEEDED(hr) && m_device;
+        };
+        ComPtr<IDXGIFactory6> preferred;
+        m_dxgiFactory.As(&preferred);
+        for (UINT i=0;;++i) {
+            ComPtr<IDXGIAdapter1> adapter;
+            HRESULT hr = preferred ? preferred->EnumAdapterByGpuPreference(i,DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,IID_PPV_ARGS(&adapter))
+                                   : m_dxgiFactory->EnumAdapters1(i,&adapter);
+            if (FAILED(hr)) break;
+            DXGI_ADAPTER_DESC1 desc{};
+            if (FAILED(adapter->GetDesc1(&desc)) || (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) continue;
+            LOG("Trying D3D12 hardware adapter " << i << " (vendor=0x" << std::hex << desc.VendorId << ")");
+            if (attempt(adapter.Get())) return true;
         }
+        return attempt(nullptr);
+    };
+    if (!createDevice(&D3D12CreateDevice)) {
+        // If the interposed creation path failed, release Streamline and retry
+        // through the Windows loader. Native raster/DXR remains available.
+        if (m_streamlineInitialized) {
+            m_dlssSystem->Shutdown();
+            m_streamlineInitialized = false;
+        }
+        m_device.Reset();
+        m_dxgiFactory.Reset();
+        if (FAILED(createFactory())) return false;
+        HMODULE native = GetModuleHandleW(L"d3d12.dll");
+        if (!native) native = LoadLibraryExW(L"d3d12.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
+        auto createNative = native ? reinterpret_cast<CreateDeviceFn>(GetProcAddress(native,"D3D12CreateDevice")) : nullptr;
+        if (!createNative || !createDevice(createNative)) {
+            LOG("D3D12CreateDevice failed after native retry");
+            return false;
+        }
+        LOG("D3D12 device created through native Windows loader");
     }
-
-    ComPtr<IDXGIAdapter1> hardwareAdapter;
-    GetHardwareAdapter(factory.Get(), &hardwareAdapter);
-
-    // Сначала создаём устройство
-    if (FAILED(D3D12CreateDevice(hardwareAdapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&m_device)))) {
-        LOG("D3D12CreateDevice failed");
-        return false;
-    }
-
+    ComPtr<IDXGIFactory4> factory=m_dxgiFactory;
     // DirectX Dump Files are produced by the Agility runtime on supported OS builds.
     // Retain them locally in the editor; release games opt in through the environment.
     {
@@ -1344,6 +1512,7 @@ bool Renderer::Initialize(HWND hwnd, Camera* camera) {
     if(m_dxrAvailable) {
         m_dxrSystem->Initialize(m_device.Get(), m_commandList.Get());
         m_device.As(&m_dxrDevice);
+        InitializeMegaGeometry();
     } else {
         m_dxrDevice.Reset();
         m_dxrEnabled=false;
@@ -1463,7 +1632,10 @@ bool Renderer::Initialize(HWND hwnd, Camera* camera) {
     m_commandList.As(&m_dxrCommandList);
     m_commandList->Close();
 
-    D3D12_ROOT_PARAMETER1 rootParameters[7] = {};
+    // Generated on other threads while the shaders load.
+    auto cloudNoise = std::async(std::launch::async, CloudNoise::Generate);
+
+    D3D12_ROOT_PARAMETER1 rootParameters[8] = {};
 
     rootParameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
     rootParameters[0].Descriptor = { 0, 0 };
@@ -1506,7 +1678,7 @@ bool Renderer::Initialize(HWND hwnd, Camera* camera) {
     rootParameters[5].DescriptorTable.pDescriptorRanges = &space1Range;
     rootParameters[5].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 
-    D3D12_STATIC_SAMPLER_DESC samplers[3] = {};
+    D3D12_STATIC_SAMPLER_DESC samplers[4] = {};
     
     // Sampler 0: register(s0, space0)
     samplers[0].Filter = D3D12_FILTER_ANISOTROPIC;
@@ -1546,6 +1718,8 @@ bool Renderer::Initialize(HWND hwnd, Camera* camera) {
     rootParameters[6].ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     rootParameters[6].Constants={1,0,4};
     rootParameters[6].ShaderVisibility=D3D12_SHADER_VISIBILITY_ALL;
+    rootParameters[7]=CloudNoiseParameter();
+    samplers[3]=CloudNoiseSampler();
 
     // Detect highest supported Root Signature version
     D3D12_FEATURE_DATA_ROOT_SIGNATURE featureData = {};
@@ -1561,15 +1735,15 @@ bool Renderer::Initialize(HWND hwnd, Camera* camera) {
     
     if (m_highestRootSignatureVersion == D3D_ROOT_SIGNATURE_VERSION_1_1) {
         rootSignatureDesc.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
-        rootSignatureDesc.Desc_1_1.NumParameters = 7;
+        rootSignatureDesc.Desc_1_1.NumParameters = 8;
         rootSignatureDesc.Desc_1_1.pParameters = rootParameters;
-        rootSignatureDesc.Desc_1_1.NumStaticSamplers = 3;
+        rootSignatureDesc.Desc_1_1.NumStaticSamplers = 4;
         rootSignatureDesc.Desc_1_1.pStaticSamplers = samplers;
         rootSignatureDesc.Desc_1_1.Flags = rootSignatureFlags;
     } else {
         rootSignatureDesc.Version = D3D_ROOT_SIGNATURE_VERSION_1_0;
-        static std::vector<D3D12_ROOT_PARAMETER> rootParamsV10(7);
-        for (int i = 0; i < 7; ++i) {
+        static std::vector<D3D12_ROOT_PARAMETER> rootParamsV10(8);
+        for (int i = 0; i < 8; ++i) {
             rootParamsV10[i].ParameterType = rootParameters[i].ParameterType;
             rootParamsV10[i].ShaderVisibility = rootParameters[i].ShaderVisibility;
             if (rootParameters[i].ParameterType == D3D12_ROOT_PARAMETER_TYPE_CBV ||
@@ -1581,7 +1755,7 @@ bool Renderer::Initialize(HWND hwnd, Camera* camera) {
                 rootParamsV10[i].Constants=rootParameters[i].Constants;
             } else if (rootParameters[i].ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
                 rootParamsV10[i].DescriptorTable.NumDescriptorRanges = rootParameters[i].DescriptorTable.NumDescriptorRanges;
-                static D3D12_DESCRIPTOR_RANGE tableRanges[7][1];
+                static D3D12_DESCRIPTOR_RANGE tableRanges[8][1];
                 for(UINT r=0; r<rootParameters[i].DescriptorTable.NumDescriptorRanges; ++r) {
                     tableRanges[i][r].RangeType = rootParameters[i].DescriptorTable.pDescriptorRanges[r].RangeType;
                     tableRanges[i][r].NumDescriptors = rootParameters[i].DescriptorTable.pDescriptorRanges[r].NumDescriptors;
@@ -1592,9 +1766,9 @@ bool Renderer::Initialize(HWND hwnd, Camera* camera) {
                 rootParamsV10[i].DescriptorTable.pDescriptorRanges = tableRanges[i];
             }
         }
-        rootSignatureDesc.Desc_1_0.NumParameters = 7;
+        rootSignatureDesc.Desc_1_0.NumParameters = 8;
         rootSignatureDesc.Desc_1_0.pParameters = rootParamsV10.data();
-        rootSignatureDesc.Desc_1_0.NumStaticSamplers = 3;
+        rootSignatureDesc.Desc_1_0.NumStaticSamplers = 4;
         rootSignatureDesc.Desc_1_0.pStaticSamplers = samplers;
         rootSignatureDesc.Desc_1_0.Flags = rootSignatureFlags;
     }
@@ -1679,10 +1853,14 @@ bool Renderer::Initialize(HWND hwnd, Camera* camera) {
     HRESULT hrPSO = m_pipelineCache.Mesh("mesh-main",&streamDesc,m_rootSignature.Get(),{psoStream.AS.AS,psoStream.MS.MS,psoStream.PS.PS},IID_PPV_ARGS(&m_pipelineState));
     psoStream.RTVFormats.RTVFormats.NumRenderTargets=5;psoStream.RTVFormats.RTVFormats.RTFormats[3]=DXGI_FORMAT_R16G16B16A16_FLOAT;psoStream.RTVFormats.RTVFormats.RTFormats[4]=DXGI_FORMAT_R16G16B16A16_FLOAT;
     auto rrPipelineResult=m_pipelineCache.Mesh("mesh-guides",&streamDesc,m_rootSignature.Get(),{psoStream.AS.AS,psoStream.MS.MS,psoStream.PS.PS},IID_PPV_ARGS(&m_rrPipelineState));
-    if(FAILED(rrPipelineResult)){LOG("ERROR: RR pipeline creation failed: 0x"<<std::hex<<rrPipelineResult);return false;}
+    if(FAILED(hrPSO)||FAILED(rrPipelineResult)){
+        LOG("Mesh pipeline creation failed: main=0x"<<std::hex<<hrPSO<<" guides=0x"<<rrPipelineResult<<std::dec<<"; switching to the vertex pipeline");
+        m_pipelineState.Reset();m_rrPipelineState.Reset();
+        m_meshShadersAvailable=false;
+    }
     psoStream.RTVFormats.RTVFormats.NumRenderTargets=3;
 
-    if (FAILED(hrPSO) || !m_pipelineState) {
+    if (m_meshShadersAvailable && !m_pipelineState) {
         LOG("ERROR: Main PSO creation failed with HRESULT: 0x" << std::hex << hrPSO);
         
         ComPtr<ID3D12InfoQueue> infoQueue;
@@ -1701,10 +1879,10 @@ bool Renderer::Initialize(HWND hwnd, Camera* camera) {
         }
         return false;
     }
-    LOG("Main PSO created successfully");
+    if(m_meshShadersAvailable) LOG("Main PSO created successfully");
 
     // Shadow Pass PSO (Mesh Shader Depth-Only)
-    {
+    if(m_meshShadersAvailable) {
         MeshShaderPipelineStream vsmShadowStream = {};
         vsmShadowStream.RootSignature.pRootSignature = m_rootSignature.Get();
         vsmShadowStream.AS.AS = { amplificationShader->GetBufferPointer(), amplificationShader->GetBufferSize() };
@@ -1742,12 +1920,18 @@ bool Renderer::Initialize(HWND hwnd, Camera* camera) {
         }
     }
 
-    }else if(!InitializeVertexPipeline())return false;
+    }
+    if(!m_meshShadersAvailable && !InitializeVertexPipeline())return false;
 
     if(!InitializeTessellation()){LOG("Tessellation pipeline initialization failed");return false;}
 
-    if (FAILED(m_commandAllocator->Reset())) return false;
-    if (FAILED(m_commandList->Reset(m_commandAllocator.Get(), m_pipelineState.Get()))) return false;
+    const auto initFailed = [&](const char* step, HRESULT result) {
+        LOG("Init: " << step << " failed: 0x" << std::hex << static_cast<unsigned long>(result)
+            << ", device state 0x" << static_cast<unsigned long>(m_device->GetDeviceRemovedReason()) << std::dec);
+        return false;
+    };
+    if (HRESULT hr = m_commandAllocator->Reset(); FAILED(hr)) return initFailed("command allocator reset", hr);
+    if (HRESULT hr = m_commandList->Reset(m_commandAllocator.Get(), m_pipelineState.Get()); FAILED(hr)) return initFailed("command list reset", hr);
 
     float s = 500.0f;
     std::vector<Renderer::Vertex> verts;
@@ -1987,9 +2171,9 @@ bool Renderer::Initialize(HWND hwnd, Camera* camera) {
     vbDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
     vbDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
 
-    if (FAILED(m_device->CreateCommittedResource(
+    if (HRESULT hr = m_device->CreateCommittedResource(
         &m_heapPropsUpload, D3D12_HEAP_FLAG_NONE, &vbDesc,
-        D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&m_vertexBuffer)))) return false;
+        D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&m_vertexBuffer)); FAILED(hr)) return initFailed("vertex buffer creation", hr);
     if (m_vertexBuffer) m_vertexBuffer->SetName(L"GeometryVertexBuffer");
 
     LOG("VertexBuffer size: " << vertexBufferSize << ", IndexBuffer size: " << indexBufferSize);
@@ -2051,7 +2235,7 @@ bool Renderer::Initialize(HWND hwnd, Camera* camera) {
     LOG("Meshlets built successfully: " << m_meshletCount);
 
     D3D12_RESOURCE_DESC cbDesc = vbDesc;
-    cbDesc.Width = 32 * 1024 * 1024;
+    cbDesc.Width = m_sceneCbBytes;
 
     if (FAILED(m_device->CreateCommittedResource(
         &m_heapPropsUpload, D3D12_HEAP_FLAG_NONE, &cbDesc,
@@ -2064,7 +2248,7 @@ bool Renderer::Initialize(HWND hwnd, Camera* camera) {
     cbvDesc.SizeInBytes = (sizeof(SceneConstantBuffer) + 255) & ~255;
     
     D3D12_DESCRIPTOR_HEAP_DESC mainHeapDesc = {};
-    mainHeapDesc.NumDescriptors = 8192;
+    mainHeapDesc.NumDescriptors = CloudNoiseSrvIndex + 1;
     mainHeapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     mainHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
     if (FAILED(m_device->CreateDescriptorHeap(&mainHeapDesc, IID_PPV_ARGS(&m_mainDescHeap)))) return false;
@@ -2157,6 +2341,19 @@ bool Renderer::Initialize(HWND hwnd, Camera* camera) {
         handle.ptr += i * m_cbvSrvDescriptorSize;
         m_device->CreateShaderResourceView(nullptr, &nullSrvDesc, handle);
     }
+
+    {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC nvNull{};
+        nvNull.Format=DXGI_FORMAT_R32_UINT;
+        nvNull.ViewDimension=D3D12_UAV_DIMENSION_BUFFER;
+        nvNull.Buffer.NumElements=1;
+        auto handle=mainHeapHandle;
+        handle.ptr+=UINT64(8192)*m_cbvSrvDescriptorSize;
+        m_device->CreateUnorderedAccessView(nullptr,nullptr,&nvNull,handle);
+    }
+
+    // Without its noise the sky has no clouds, which is no reason to stop.
+    if (!CreateCloudNoiseTexture(cloudNoise.get())) LOG("Cloud noise texture creation failed");
 
     // 1x1 White Texture
     {
@@ -2485,7 +2682,8 @@ bool Renderer::Initialize(HWND hwnd, Camera* camera) {
             rangeDepth.BaseShaderRegister = 1;
             rangeDepth.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE;
 
-            D3D12_ROOT_PARAMETER1 params[3];
+            D3D12_ROOT_PARAMETER1 params[4];
+            params[3] = CloudNoiseParameter();
             params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
             params[0].Descriptor = { 0, 0 };
             params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
@@ -2507,18 +2705,22 @@ bool Renderer::Initialize(HWND hwnd, Camera* camera) {
             sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
             sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 
+            static D3D12_STATIC_SAMPLER_DESC cloudSamplers[2];
+            cloudSamplers[0] = sampler;
+            cloudSamplers[1] = CloudNoiseSampler();
+
             D3D12_VERSIONED_ROOT_SIGNATURE_DESC rsDesc = {};
             rsDesc.Version = m_highestRootSignatureVersion;
             if (m_highestRootSignatureVersion == D3D_ROOT_SIGNATURE_VERSION_1_1) {
-                rsDesc.Desc_1_1.NumParameters = 3;
+                rsDesc.Desc_1_1.NumParameters = 4;
                 rsDesc.Desc_1_1.pParameters = params;
-                rsDesc.Desc_1_1.NumStaticSamplers = 1;
-                rsDesc.Desc_1_1.pStaticSamplers = &sampler;
+                rsDesc.Desc_1_1.NumStaticSamplers = 2;
+                rsDesc.Desc_1_1.pStaticSamplers = cloudSamplers;
                 rsDesc.Desc_1_1.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
             } else {
-                static D3D12_ROOT_PARAMETER paramsV10[3];
-                static D3D12_DESCRIPTOR_RANGE rangesV10[3][1];
-                for(int i=0; i<3; ++i) {
+                static D3D12_ROOT_PARAMETER paramsV10[4];
+                static D3D12_DESCRIPTOR_RANGE rangesV10[4][1];
+                for(int i=0; i<4; ++i) {
                     paramsV10[i].ParameterType = params[i].ParameterType;
                     paramsV10[i].ShaderVisibility = params[i].ShaderVisibility;
                     if(params[i].ParameterType == D3D12_ROOT_PARAMETER_TYPE_CBV) {
@@ -2534,12 +2736,10 @@ bool Renderer::Initialize(HWND hwnd, Camera* camera) {
                         paramsV10[i].DescriptorTable.pDescriptorRanges = rangesV10[i];
                     }
                 }
-                rsDesc.Desc_1_0.NumParameters = 3;
+                rsDesc.Desc_1_0.NumParameters = 4;
                 rsDesc.Desc_1_0.pParameters = paramsV10;
-                rsDesc.Desc_1_0.NumStaticSamplers = 1;
-                static D3D12_STATIC_SAMPLER_DESC samplerV10;
-                memcpy(&samplerV10, &sampler, sizeof(D3D12_STATIC_SAMPLER_DESC));
-                rsDesc.Desc_1_0.pStaticSamplers = &samplerV10;
+                rsDesc.Desc_1_0.NumStaticSamplers = 2;
+                rsDesc.Desc_1_0.pStaticSamplers = cloudSamplers;
                 rsDesc.Desc_1_0.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
             }
 
@@ -2579,19 +2779,11 @@ bool Renderer::Initialize(HWND hwnd, Camera* camera) {
                 rt.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
             }
 
-            gatherPsoDesc.BlendState.RenderTarget[0].BlendEnable = TRUE;
-            gatherPsoDesc.BlendState.RenderTarget[0].SrcBlend = D3D12_BLEND_ONE;
-            gatherPsoDesc.BlendState.RenderTarget[0].DestBlend = D3D12_BLEND_ONE;
-            gatherPsoDesc.BlendState.RenderTarget[0].BlendOp = D3D12_BLEND_OP_ADD;
-            gatherPsoDesc.BlendState.RenderTarget[0].SrcBlendAlpha = D3D12_BLEND_ONE;
-            gatherPsoDesc.BlendState.RenderTarget[0].DestBlendAlpha = D3D12_BLEND_ONE;
-            gatherPsoDesc.BlendState.RenderTarget[0].BlendOpAlpha = D3D12_BLEND_OP_ADD;
-
             gatherPsoDesc.DepthStencilState.DepthEnable = FALSE;
             gatherPsoDesc.SampleMask = UINT_MAX;
             gatherPsoDesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
             gatherPsoDesc.NumRenderTargets = 1;
-            gatherPsoDesc.RTVFormats[0] = DXGI_FORMAT_R32G32B32A32_FLOAT;
+            gatherPsoDesc.RTVFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
             gatherPsoDesc.SampleDesc.Count = 1;
             
             HRESULT hr = m_pipelineCache.Graphics("m_cloudGatherPipelineState",&gatherPsoDesc,IID_PPV_ARGS(&m_cloudGatherPipelineState));
@@ -2634,7 +2826,7 @@ bool Renderer::Initialize(HWND hwnd, Camera* camera) {
     {
         // Create root signature for composite (4 SRVs: SceneColor, SSAO, SSGI, RayTracing)
         // Using version 1.0 structures (non-versioned desc)
-        D3D12_ROOT_PARAMETER compParams[8];
+        D3D12_ROOT_PARAMETER compParams[9];
         D3D12_DESCRIPTOR_RANGE compRanges[7];
         ZeroMemory(compParams, sizeof(compParams));
         ZeroMemory(compRanges, sizeof(compRanges));
@@ -2655,8 +2847,13 @@ bool Renderer::Initialize(HWND hwnd, Camera* camera) {
             compParams[i + 1].DescriptorTable.pDescriptorRanges = &compRanges[i];
             compParams[i + 1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
         }
-        D3D12_STATIC_SAMPLER_DESC compSampler;
-        ZeroMemory(&compSampler, sizeof(compSampler));
+        compParams[8].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        compParams[8].DescriptorTable = {1, &s_cloudNoiseRangeV10};
+        compParams[8].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        D3D12_STATIC_SAMPLER_DESC compSamplers[2];
+        ZeroMemory(compSamplers, sizeof(compSamplers));
+        compSamplers[1] = CloudNoiseSampler();
+        auto& compSampler = compSamplers[0];
         compSampler.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
         compSampler.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
         compSampler.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
@@ -2666,10 +2863,10 @@ bool Renderer::Initialize(HWND hwnd, Camera* camera) {
         compSampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
         
         D3D12_ROOT_SIGNATURE_DESC compRootDesc = {};
-        compRootDesc.NumParameters = 8;
+        compRootDesc.NumParameters = 9;
         compRootDesc.pParameters = compParams;
-        compRootDesc.NumStaticSamplers = 1;
-        compRootDesc.pStaticSamplers = &compSampler;
+        compRootDesc.NumStaticSamplers = 2;
+        compRootDesc.pStaticSamplers = compSamplers;
         compRootDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
         
         ComPtr<ID3DBlob> compRSBlob, compRSError;
@@ -3541,16 +3738,18 @@ bool Renderer::Initialize(HWND hwnd, Camera* camera) {
             CD3DX12_DESCRIPTOR_RANGE1 uavRange;
             uavRange.Init(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2, 0); // u0: Fog Volume, u1: Accumulation
 
-            CD3DX12_ROOT_PARAMETER1 rootParams[3];
+            const D3D12_STATIC_SAMPLER_DESC noiseSampler = CloudNoiseSampler();
+            CD3DX12_ROOT_PARAMETER1 rootParams[4];
             rootParams[0].InitAsConstantBufferView(0); // b0: Scene Constants
             rootParams[1].InitAsDescriptorTable(1, &srvRange); // t0: Astra GI Radiance Atlas
             rootParams[2].InitAsDescriptorTable(1, &uavRange); // u0, u1: Fog Volume, Accumulation
+            rootParams[3].InitAsDescriptorTable(1, &s_cloudNoiseRange);
 
             CD3DX12_VERSIONED_ROOT_SIGNATURE_DESC sigDesc;
             if (m_highestRootSignatureVersion == D3D_ROOT_SIGNATURE_VERSION_1_1) {
-                sigDesc.Init_1_1(_countof(rootParams), rootParams, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE);
+                sigDesc.Init_1_1(_countof(rootParams), rootParams, 1, &noiseSampler, D3D12_ROOT_SIGNATURE_FLAG_NONE);
             } else {
-                static CD3DX12_ROOT_PARAMETER rootParamsV10[3];
+                static CD3DX12_ROOT_PARAMETER rootParamsV10[4];
                 rootParamsV10[0].InitAsConstantBufferView(0);
                 static CD3DX12_DESCRIPTOR_RANGE srvRangeV10;
                 srvRangeV10.Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0);
@@ -3558,7 +3757,8 @@ bool Renderer::Initialize(HWND hwnd, Camera* camera) {
                 static CD3DX12_DESCRIPTOR_RANGE uavRangeV10;
                 uavRangeV10.Init(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2, 0);
                 rootParamsV10[2].InitAsDescriptorTable(1, &uavRangeV10);
-                sigDesc.Init_1_0(3, rootParamsV10, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE);
+                rootParamsV10[3].InitAsDescriptorTable(1, &s_cloudNoiseRangeV10);
+                sigDesc.Init_1_0(4, rootParamsV10, 1, &noiseSampler, D3D12_ROOT_SIGNATURE_FLAG_NONE);
             }
 
             if (FAILED(CreateRootSignature(&sigDesc, &m_volumetricFogRootSignature))) {
@@ -4071,6 +4271,7 @@ bool Renderer::Initialize(HWND hwnd, Camera* camera) {
     m_commandQueue->ExecuteCommandLists(_countof(ppCommandLists), ppCommandLists);
     
     WaitForPreviousFrame();
+    m_cloudNoiseUpload.Reset();
     LOG("Wait for frame done");
 
     LOG("Calling Resize");
@@ -4112,8 +4313,48 @@ bool Renderer::Initialize(HWND hwnd, Camera* camera) {
     return true;
 }
 
+// Free textures nobody has used for a while, so long editor sessions neither
+// fill video memory nor run out of material descriptors.
+void Renderer::ReleaseUnusedTextures() {
+    constexpr UINT keepFrames = 600;
+    if (m_frameCounter % 60 != 0 || !m_mainDescHeap) return;
+    for (size_t i = 0; i < m_textures.size();) {
+        auto& texture = m_textures[i];
+        const auto preview = std::find(m_editorPreviewTextures.begin(), m_editorPreviewTextures.end(), texture);
+        const bool previewed = preview != m_editorPreviewTextures.end();
+        const auto state = texture->GetState();
+        const bool idle = (state == TextureState::Ready || state == TextureState::Error) &&
+            texture.use_count() == (previewed ? 2 : 1);
+        auto& lastUse = m_textureLastUse.try_emplace(texture.get(), m_frameCounter).first->second;
+        if (!idle) lastUse = m_frameCounter;
+        if (!idle || m_frameCounter - lastUse < keepFrames) { ++i; continue; }
+
+        if (const UINT index = texture->GetSrvIndex()) {
+            D3D12_SHADER_RESOURCE_VIEW_DESC nullDesc = {};
+            nullDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            nullDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            nullDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            nullDesc.Texture2D.MipLevels = 1;
+            auto handle = m_mainDescHeap->GetCPUDescriptorHandleForHeapStart();
+            handle.ptr += SIZE_T(index) * m_cbvSrvDescriptorSize;
+            m_device->CreateShaderResourceView(nullptr, &nullDesc, handle);
+            m_freeSrvIndices.push_back(index);
+        }
+        if (texture->GetResource()) m_retiredResources.push_back(texture->GetResource());
+        if (previewed) preview->reset(); // Keep the slot: other previews are addressed by position
+        m_textureLastUse.erase(texture.get());
+        std::erase_if(m_textureCache, [&](const auto& entry) {
+            const auto cached = entry.second.lock();
+            return !cached || cached == texture;
+        });
+        m_textures[i] = std::move(m_textures.back());
+        m_textures.pop_back();
+    }
+}
+
 void Renderer::ProcessLoadedTextures() {
     if (!m_textureStreamer) return;
+    ReleaseUnusedTextures();
 
     m_textureStreamer->Update();
 
@@ -4126,8 +4367,10 @@ void Renderer::ProcessLoadedTextures() {
     D3D12_CPU_DESCRIPTOR_HANDLE mainHeapHandle = m_mainDescHeap->GetCPUDescriptorHandleForHeapStart();
     
     for (auto& tex : newTextures) {
-        if(m_nextSrvIndex>=1000){tex->SetState(TextureState::Error);LOG("Material texture descriptor capacity reached");continue;}
-        UINT srvIndex = m_nextSrvIndex++;
+        if(m_freeSrvIndices.empty()&&m_nextSrvIndex>=1000){tex->SetState(TextureState::Error);LOG("Material texture descriptor capacity reached");continue;}
+        UINT srvIndex;
+        if (m_freeSrvIndices.empty()) srvIndex = m_nextSrvIndex++;
+        else { srvIndex = m_freeSrvIndices.back(); m_freeSrvIndices.pop_back(); }
         tex->SetSrvIndex(srvIndex);
 
         D3D12_CPU_DESCRIPTOR_HANDLE srvHandle = mainHeapHandle;
@@ -4146,7 +4389,7 @@ void Renderer::ProcessLoadedTextures() {
 std::shared_ptr<Texture> Renderer::LoadTexture(const std::string& filepath) {
     if (!m_textureStreamer) return nullptr;
     auto key=TextureCacheKey(filepath);
-    if(auto it=m_textureCache.find(key);it!=m_textureCache.end())if(auto cached=it->second.lock())return cached;
+    if(auto it=m_textureCache.find(key);it!=m_textureCache.end())if(auto cached=it->second.lock()){m_textureLastUse[cached.get()]=m_frameCounter;return cached;}
     auto tex = m_textureStreamer->LoadTexture(filepath);
     if (tex) {m_textureCache[key]=tex;m_textures.push_back(tex);}
     return tex;
@@ -5056,17 +5299,18 @@ void Renderer::Resize(int width, int height) {
     {
         D3D12_RESOURCE_DESC mboitDesc = {};
         mboitDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-        mboitDesc.Width = m_renderWidth;
-        mboitDesc.Height = m_renderHeight;
+        // Half-resolution cloud radiance, filtered by the cloud resolve pass.
+        mboitDesc.Width = (m_renderWidth + 1) / 2;
+        mboitDesc.Height = (m_renderHeight + 1) / 2;
         mboitDesc.DepthOrArraySize = 1;
         mboitDesc.MipLevels = 1;
-        mboitDesc.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        mboitDesc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
         mboitDesc.SampleDesc.Count = 1;
         mboitDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
         mboitDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
 
         D3D12_CLEAR_VALUE mboitClear = {};
-        mboitClear.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        mboitClear.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
         mboitClear.Color[0] = 0; mboitClear.Color[1] = 0; mboitClear.Color[2] = 0; mboitClear.Color[3] = 0;
 
         HRESULT hrMBOIT = m_device->CreateCommittedResource(
@@ -5076,7 +5320,7 @@ void Renderer::Resize(int width, int height) {
         if (FAILED(hrMBOIT)) {
             LOG("MBOIT CreateCommittedResource FAILED: 0x" << std::hex << hrMBOIT);
         } else {
-            m_mboitMomentsTexture->SetName(L"MBOITMomentsTexture");
+            m_mboitMomentsTexture->SetName(L"HalfResolutionClouds");
         }
         
         if (m_mboitMomentsTexture) {
@@ -5085,7 +5329,7 @@ void Renderer::Resize(int width, int height) {
             m_device->CreateRenderTargetView(m_mboitMomentsTexture.Get(), nullptr, mboitHandle);
 
             D3D12_SHADER_RESOURCE_VIEW_DESC mboitSrvDesc = {};
-            mboitSrvDesc.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+            mboitSrvDesc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
             mboitSrvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
             mboitSrvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
             mboitSrvDesc.Texture2D.MipLevels = 1;
@@ -5095,7 +5339,7 @@ void Renderer::Resize(int width, int height) {
             m_device->CreateShaderResourceView(m_mboitMomentsTexture.Get(), &mboitSrvDesc, srvHandle);
         }
 
-        if (m_mboitMomentsTexture) m_mboitMomentsTexture->SetName(L"MBOITMomentsTexture");
+        if (m_mboitMomentsTexture) m_mboitMomentsTexture->SetName(L"HalfResolutionClouds");
     }
 
     {
@@ -5200,6 +5444,34 @@ bool Renderer::IsDeviceRemoved() const {
     return false;
 }
 
+// Called when the GPU is idle and before the command list is opened.
+void Renderer::EnsureSceneConstantCapacity() {
+    const UINT64 stride = (sizeof(SceneConstantBuffer) + 255) & ~UINT64(255);
+    const UINT64 needed = (UINT64(m_sceneCbRequired) + 2) * stride;
+    if (needed <= m_sceneCbBytes || !m_constantBuffer) return;
+    const UINT64 limit = 1024ull * 1024 * 1024;
+    const UINT64 bytes = (std::min)(limit, needed + needed / 2);
+    if (bytes <= m_sceneCbBytes) return;
+    auto buffer = CreateBuffer(bytes, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ, m_heapPropsUpload);
+    UINT8* mapped = nullptr;
+    D3D12_RANGE readRange = {0, 0};
+    if (!buffer || FAILED(buffer->Map(0, &readRange, reinterpret_cast<void**>(&mapped)))) {
+        LOG("Scene constant buffer could not grow; some objects will not be drawn");
+        m_sceneCbRequired = 0;
+        return;
+    }
+    m_retiredResources.push_back(m_constantBuffer);
+    m_constantBuffer = buffer;
+    m_constantBuffer->SetName(L"MainConstantBuffer");
+    m_pCbvDataBegin = mapped;
+    m_sceneCbBytes = bytes;
+    D3D12_CONSTANT_BUFFER_VIEW_DESC cbvDesc = {};
+    cbvDesc.BufferLocation = m_constantBuffer->GetGPUVirtualAddress();
+    cbvDesc.SizeInBytes = 64 * 1024;
+    m_device->CreateConstantBufferView(&cbvDesc, m_mainDescHeap->GetCPUDescriptorHandleForHeapStart());
+    LOG("Scene constant buffer enlarged to " << bytes / (1024 * 1024) << " MB");
+}
+
 void Renderer::Render(float dt) {
     m_dlssRRActive = false; // Only successful evaluation marks this frame active.
     MarkLatencyStage(1);
@@ -5229,6 +5501,7 @@ void Renderer::Render(float dt) {
     m_frameCounter++;
     if (m_device->GetDeviceRemovedReason() != S_OK) return;
     ProcessLoadedTextures();
+    EnsureSceneConstantCapacity();
 
     if (m_upscaleTechnique != UpscaleTechnique::None||m_taaEnabled) {
         m_camera->Jitter(m_frameCounter, m_renderWidth, m_renderHeight);
@@ -5274,6 +5547,7 @@ void Renderer::Render(float dt) {
         m_constantBufferData.lightColor = XMFLOAT3(m_baseLightColor.x * solarScale,
             m_baseLightColor.y * solarScale, m_baseLightColor.z * solarScale);
     }
+    UpdateKeyLight(lightningFlash);
     m_constantBufferData.pad3 = (m_dxrEnabled && m_dxrDevice) ? 1.0f : 0.0f;
     m_constantBufferData.pad2 = (m_vsmEnabled&&m_shadowMapTexture&&m_vsmShadowPipelineState)?1.f:0.f;
 
@@ -5291,7 +5565,7 @@ void Renderer::Render(float dt) {
     }
 
     // 0. Compute Sun Light Direction & View-Projection Matrix for Directional Shadows
-    XMVECTOR sunDir = XMVector3Normalize(XMLoadFloat3(&m_constantBufferData.lightDir));
+    XMVECTOR sunDir = XMVector3Normalize(XMLoadFloat4(&m_constantBufferData.keyLightDir));
     XMVECTOR camPosVec = XMLoadFloat3(&camPos);
     XMVECTOR shadowTarget = camPosVec;
     XMVECTOR shadowCamPos = shadowTarget - sunDir * 150.0f;
@@ -5445,6 +5719,7 @@ void Renderer::Render(float dt) {
     auto gpuStamp=[&](UINT index){if(m_queryHeap&&m_queryReadbackBuffer)m_commandList->EndQuery(m_queryHeap.Get(),D3D12_QUERY_TYPE_TIMESTAMP,index);};
     if(!m_dxrAvailable) m_dxrEnabled=false;
     if(m_cullingProbeOutside)m_vsmEnabled=false;
+    UpdateGeometryStreaming(eye);
     // Update DXR Raytracing acceleration structures at the beginning of the frame
     if (m_dxrEnabled && m_dxrDevice) {
         if (m_rtSceneDirty || !m_tlas) {
@@ -5456,6 +5731,10 @@ void Renderer::Render(float dt) {
 
     UINT cbStride = (sizeof(SceneConstantBuffer) + 255) & ~255;
     UINT currentCbIndex = 0;
+    // The last slot is reserved for the composite pass. Objects that do not fit
+    // are skipped for one frame; the buffer grows before the next one.
+    const UINT64 compositeOffset = (m_sceneCbBytes / cbStride - 1) * cbStride;
+    const auto fitsSceneCb = [&](UINT64 offset) { return m_pCbvDataBegin && offset + cbStride <= compositeOffset; };
 
     gpuStamp(2);
     // --- Mesh Shader Directional Shadow Map Pass ---
@@ -5506,9 +5785,8 @@ void Renderer::Render(float dt) {
 
             currentCbIndex++;
             UINT64 cbOffset = (UINT64)currentCbIndex * cbStride;
-            if (m_pCbvDataBegin && cbOffset + sizeof(SceneConstantBuffer) <= 32 * 1024 * 1024) {
-                memcpy(reinterpret_cast<UINT8*>(m_pCbvDataBegin) + cbOffset, &cbData, sizeof(SceneConstantBuffer));
-            }
+            if (!fitsSceneCb(cbOffset)) continue;
+            memcpy(reinterpret_cast<UINT8*>(m_pCbvDataBegin) + cbOffset, &cbData, sizeof(SceneConstantBuffer));
             m_commandList->SetGraphicsRootConstantBufferView(0, m_constantBuffer->GetGPUVirtualAddress() + cbOffset);
             uint32_t asGroupCount = (model.meshletCount + 31) / 32;
             if(!DrawTessellated(model.material,model.indexCount,true,false))DrawGeometry(asGroupCount,model.indexCount);
@@ -5517,6 +5795,7 @@ void Renderer::Render(float dt) {
         // Render dynamic models to shadow map
         for (auto& model : m_dynamicModels) {
             if (!m_hlodVisibility.Visible(model.visible, model.hlod)) continue;
+            if (!model.indexCount || !model.vertexBuffer || !model.indexBuffer || !model.meshletBuffer) continue;
             XMMATRIX scale = XMMatrixScaling(model.scale.x, model.scale.y, model.scale.z);
             XMMATRIX rot = XMMatrixRotationRollPitchYaw(
                 XMConvertToRadians(model.rotation.x),
@@ -5536,9 +5815,8 @@ void Renderer::Render(float dt) {
 
             currentCbIndex++;
             UINT64 cbOffset = (UINT64)currentCbIndex * cbStride;
-            if (m_pCbvDataBegin && cbOffset + sizeof(SceneConstantBuffer) <= 32 * 1024 * 1024) {
-                memcpy(reinterpret_cast<UINT8*>(m_pCbvDataBegin) + cbOffset, &cbData, sizeof(SceneConstantBuffer));
-            }
+            if (!fitsSceneCb(cbOffset)) continue;
+            memcpy(reinterpret_cast<UINT8*>(m_pCbvDataBegin) + cbOffset, &cbData, sizeof(SceneConstantBuffer));
             m_commandList->SetGraphicsRootConstantBufferView(0, m_constantBuffer->GetGPUVirtualAddress() + cbOffset);
             if (model.vertexBuffer && model.indexBuffer && model.meshletBuffer) {
                 m_commandList->SetGraphicsRootShaderResourceView(2, model.vertexBuffer->GetGPUVirtualAddress());
@@ -5611,7 +5889,7 @@ void Renderer::Render(float dt) {
                 cb.meshletStart=model.meshletStart; cb.meshletCount=model.meshletCount;
                 cb.baseVertexLocation=model.baseVertexLocation; cb.startIndexLocation=model.startIndexLocation;
                 UINT64 offset=UINT64(++currentCbIndex)*cbStride;
-                if (offset+sizeof(cb)>32*1024*1024) { LOG("Local shadow constant buffer exhausted"); return; }
+                if (!fitsSceneCb(offset)) continue;
                 memcpy(m_pCbvDataBegin+offset,&cb,sizeof(cb));
                 m_commandList->SetGraphicsRootConstantBufferView(0,m_constantBuffer->GetGPUVirtualAddress()+offset);
                 const UINT groups=(model.meshletCount+31)/32;
@@ -5626,7 +5904,7 @@ void Renderer::Render(float dt) {
                     XMMatrixTranslation(model.position.x,model.position.y,model.position.z);
                 cb.meshletStart=0; cb.meshletCount=model.meshletCount; cb.baseVertexLocation=0; cb.startIndexLocation=0;
                 UINT64 offset=UINT64(++currentCbIndex)*cbStride;
-                if (offset+sizeof(cb)>32*1024*1024) { LOG("Local shadow constant buffer exhausted"); return; }
+                if (!fitsSceneCb(offset)) continue;
                 memcpy(m_pCbvDataBegin+offset,&cb,sizeof(cb));
                 m_commandList->SetGraphicsRootConstantBufferView(0,m_constantBuffer->GetGPUVirtualAddress()+offset);
                 m_commandList->SetGraphicsRootShaderResourceView(2,model.vertexBuffer->GetGPUVirtualAddress());
@@ -5670,7 +5948,7 @@ void Renderer::Render(float dt) {
                 cb.meshletStart=model.meshletStart; cb.meshletCount=model.meshletCount;
                 cb.baseVertexLocation=model.baseVertexLocation; cb.startIndexLocation=model.startIndexLocation;
                 UINT64 offset=UINT64(++currentCbIndex)*cbStride;
-                if (offset+sizeof(cb)>32*1024*1024) { LOG("Local shadow constant buffer exhausted"); return; }
+                if (!fitsSceneCb(offset)) continue;
                 memcpy(m_pCbvDataBegin+offset,&cb,sizeof(cb));
                 m_commandList->SetGraphicsRootConstantBufferView(0,m_constantBuffer->GetGPUVirtualAddress()+offset);
                 const UINT groups=(model.meshletCount+31)/32;
@@ -5685,7 +5963,7 @@ void Renderer::Render(float dt) {
                     XMMatrixTranslation(model.position.x,model.position.y,model.position.z);
                 cb.meshletStart=0; cb.meshletCount=model.meshletCount; cb.baseVertexLocation=0; cb.startIndexLocation=0;
                 UINT64 offset=UINT64(++currentCbIndex)*cbStride;
-                if (offset+sizeof(cb)>32*1024*1024) { LOG("Local shadow constant buffer exhausted"); return; }
+                if (!fitsSceneCb(offset)) continue;
                 memcpy(m_pCbvDataBegin+offset,&cb,sizeof(cb));
                 m_commandList->SetGraphicsRootConstantBufferView(0,m_constantBuffer->GetGPUVirtualAddress()+offset);
                 m_commandList->SetGraphicsRootShaderResourceView(2,model.vertexBuffer->GetGPUVirtualAddress());
@@ -5752,6 +6030,7 @@ void Renderer::Render(float dt) {
 
     ID3D12DescriptorHeap* mainHeaps[] = { m_mainDescHeap.Get() };
     m_commandList->SetDescriptorHeaps(1, mainHeaps);
+    m_commandList->SetGraphicsRootDescriptorTable(7, CloudNoiseTable());
 
     // Устанавливаем таблицу текстур (параметр 1)
     m_commandList->SetGraphicsRootDescriptorTable(1, m_mainDescHeap->GetGPUDescriptorHandleForHeapStart());
@@ -5823,9 +6102,8 @@ void Renderer::Render(float dt) {
 
         currentCbIndex++;
         UINT64 cbOffset = (UINT64)currentCbIndex * cbStride;
-        if (m_pCbvDataBegin && cbOffset + sizeof(SceneConstantBuffer) <= 32 * 1024 * 1024) {
-            memcpy(reinterpret_cast<UINT8*>(m_pCbvDataBegin) + cbOffset, &cbData, sizeof(SceneConstantBuffer));
-        }
+        if (!fitsSceneCb(cbOffset)) continue;
+        memcpy(reinterpret_cast<UINT8*>(m_pCbvDataBegin) + cbOffset, &cbData, sizeof(SceneConstantBuffer));
 
         if(EngineRenderTraceEnabled())LOG("Model: " << model.name << " visible=" << model.visible << " meshletStart=" << model.meshletStart << " meshletCount=" << model.meshletCount);
         m_commandList->SetGraphicsRootConstantBufferView(0, m_constantBuffer->GetGPUVirtualAddress() + cbOffset);
@@ -5839,6 +6117,7 @@ void Renderer::Render(float dt) {
     // Dynamic models (m_dynamicModels)
     for (auto& model : m_dynamicModels) {
         if (!m_hlodVisibility.Visible(model.visible, model.hlod)) continue;
+        if (!model.indexCount || !model.vertexBuffer || !model.indexBuffer || !model.meshletBuffer) continue;
 
         XMMATRIX scale = XMMatrixScaling(model.scale.x, model.scale.y, model.scale.z);
         XMMATRIX rot = XMMatrixRotationRollPitchYaw(
@@ -5888,9 +6167,8 @@ void Renderer::Render(float dt) {
 
         currentCbIndex++;
         UINT64 cbOffset = (UINT64)currentCbIndex * cbStride;
-        if (m_pCbvDataBegin && cbOffset + sizeof(SceneConstantBuffer) <= 32 * 1024 * 1024) {
-            memcpy(reinterpret_cast<UINT8*>(m_pCbvDataBegin) + cbOffset, &cbData, sizeof(SceneConstantBuffer));
-        }
+        if (!fitsSceneCb(cbOffset)) continue;
+        memcpy(reinterpret_cast<UINT8*>(m_pCbvDataBegin) + cbOffset, &cbData, sizeof(SceneConstantBuffer));
 
         m_commandList->SetGraphicsRootConstantBufferView(0, m_constantBuffer->GetGPUVirtualAddress() + cbOffset);
         m_commandList->SetGraphicsRootShaderResourceView(2, model.vertexBuffer->GetGPUVirtualAddress());
@@ -5908,6 +6186,7 @@ void Renderer::Render(float dt) {
     if (m_indexBuffer) m_commandList->SetGraphicsRootShaderResourceView(3, m_indexBuffer->GetGPUVirtualAddress());
     if (m_meshletsBuffer) m_commandList->SetGraphicsRootShaderResourceView(4, m_meshletsBuffer->GetGPUVirtualAddress());
 
+    m_sceneCbRequired = currentCbIndex + 1;
     BuildDepthPyramid();
     LOG("Render: VSM Profile Start");
 
@@ -5958,6 +6237,7 @@ void Renderer::Render(float dt) {
         ID3D12DescriptorHeap* heaps[] = { m_mainDescHeap.Get() };
         m_commandList->SetDescriptorHeaps(1, heaps);
     }
+    m_commandList->SetGraphicsRootDescriptorTable(7, CloudNoiseTable());
     m_commandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
     // Runtime Virtual Texturing Pass
@@ -6085,8 +6365,8 @@ void Renderer::Render(float dt) {
         LOG("Skybox: DrawInstanced done");
     }
 
-    if (m_cloudResolvePipelineState && m_pCloudCbvDataBegin &&
-        m_cloudDensity > 0.001f && (m_constantBufferData.lightDir.y < 0.08f || m_moonIntensity > 0.f)) {
+    if (m_cloudResolvePipelineState && m_cloudGatherPipelineState && m_mboitMomentsTexture && m_pCloudCbvDataBegin &&
+        m_cloudNoiseTexture && m_cloudDensity > 0.001f) {
         CloudConstants cloudData = {};
         float fov = XMConvertToRadians(m_fov);
         float aspect = (float)m_renderWidth / (float)m_renderHeight;
@@ -6098,44 +6378,45 @@ void Renderer::Render(float dt) {
         cloudData.lightDir = m_constantBufferData.lightDir;
         cloudData.cloudDensity = m_cloudDensity;
         cloudData.celestial = XMFLOAT4(m_sunIntensity, m_moonIntensity, XMConvertToRadians(m_moonCloudRadius), m_cloudViewDistance * 1000.f);
+        cloudData.upperLayers = XMFLOAT4(m_midCloudAmount, m_highCloudAmount, 0.f, 0.f);
+        cloudData.sunDiskColor = XMFLOAT4(m_constantBufferData.lightColor.x, m_constantBufferData.lightColor.y, m_constantBufferData.lightColor.z, 0.f);
         if (m_pCloudCbvDataBegin) memcpy(m_pCloudCbvDataBegin, &cloudData, sizeof(CloudConstants));
 
-        D3D12_VIEWPORT cloudViewport = { 0.0f, 0.0f, static_cast<float>(m_renderWidth), static_cast<float>(m_renderHeight), 0.0f, 1.0f };
-        D3D12_RECT cloudScissor = { 0, 0, m_renderWidth, m_renderHeight };
-        m_commandList->RSSetViewports(1, &cloudViewport);
-        m_commandList->RSSetScissorRects(1, &cloudScissor);
+        Transition(m_commandList.Get(), m_depthStencilBuffer.Get(), m_depthStencilState, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        Transition(m_commandList.Get(), m_mboitMomentsTexture.Get(), m_mboitMomentsState, D3D12_RESOURCE_STATE_RENDER_TARGET);
 
-        D3D12_CPU_DESCRIPTOR_HANDLE targetRtvHandle = m_rtvHeap->GetCPUDescriptorHandleForHeapStart();
-        // Always render clouds to sceneColor - ray tracing will composite later
-        targetRtvHandle.ptr += m_sceneColorRtvIndex * m_rtvDescriptorSize;
-        
-        m_commandList->OMSetRenderTargets(1, &targetRtvHandle, FALSE, nullptr);
-        LOG("Render: Cloud Resolve - OMSetRenderTargets OK");
-
-        m_commandList->SetPipelineState(m_cloudResolvePipelineState.Get());
-        LOG("Render: Cloud Resolve - SetPipelineState OK");
+        ID3D12DescriptorHeap* cloudHeaps[] = { m_mainDescHeap.Get() };
+        m_commandList->SetDescriptorHeaps(1, cloudHeaps);
         m_commandList->SetGraphicsRootSignature(m_cloudResolveRootSignature.Get());
+        m_commandList->SetGraphicsRootDescriptorTable(3, CloudNoiseTable());
         m_commandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         m_commandList->SetGraphicsRootConstantBufferView(0, m_cloudConstantBuffer->GetGPUVirtualAddress());
-        LOG("Render: Cloud Resolve - Root CBV OK");
-
-        Transition(m_commandList.Get(), m_depthStencilBuffer.Get(), m_depthStencilState, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE); // Depth as SRV for cloud resolve
-        LOG("Render: Cloud Resolve - Depth transition OK");
-
-        ID3D12DescriptorHeap* cloudResolveHeaps[] = { m_mainDescHeap.Get() };
-        m_commandList->SetDescriptorHeaps(1, cloudResolveHeaps);
-        LOG("Render: Cloud Resolve - SetDescriptorHeaps OK");
-
         D3D12_GPU_DESCRIPTOR_HANDLE depthSrvGpu = m_mainDescHeap->GetGPUDescriptorHandleForHeapStart();
         depthSrvGpu.ptr += m_depthSrvIndex * m_cbvSrvDescriptorSize;
         m_commandList->SetGraphicsRootDescriptorTable(2, depthSrvGpu);
-        LOG("Render: Cloud Resolve - DescriptorTables OK");
 
-        m_commandList->DrawInstanced(3, 1, 0, 0);
-        LOG("Render: Cloud Resolve - DrawInstanced OK");
+        const auto drawClouds = [&](ID3D12PipelineState* pipeline, UINT rtvIndex, int width, int height) {
+            D3D12_VIEWPORT viewport = { 0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f };
+            D3D12_RECT scissor = { 0, 0, width, height };
+            D3D12_CPU_DESCRIPTOR_HANDLE rtv = m_rtvHeap->GetCPUDescriptorHandleForHeapStart();
+            rtv.ptr += rtvIndex * m_rtvDescriptorSize;
+            m_commandList->RSSetViewports(1, &viewport);
+            m_commandList->RSSetScissorRects(1, &scissor);
+            m_commandList->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+            m_commandList->SetPipelineState(pipeline);
+            m_commandList->DrawInstanced(3, 1, 0, 0);
+        };
+        // March the sky at half resolution, then filter it into sceneColor.
+        // Ray tracing is composited later.
+        drawClouds(m_cloudGatherPipelineState.Get(), m_mboitMomentsRtvIndex, (m_renderWidth + 1) / 2, (m_renderHeight + 1) / 2);
 
-        Transition(m_commandList.Get(), m_depthStencilBuffer.Get(), m_depthStencilState, D3D12_RESOURCE_STATE_DEPTH_WRITE); // Depth back to write
-        LOG("Render: Cloud Resolve - Depth back to write OK");
+        Transition(m_commandList.Get(), m_mboitMomentsTexture.Get(), m_mboitMomentsState, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        D3D12_GPU_DESCRIPTOR_HANDLE cloudsSrvGpu = m_mainDescHeap->GetGPUDescriptorHandleForHeapStart();
+        cloudsSrvGpu.ptr += m_mboitMomentsSrvIndex * m_cbvSrvDescriptorSize;
+        m_commandList->SetGraphicsRootDescriptorTable(1, cloudsSrvGpu);
+        drawClouds(m_cloudResolvePipelineState.Get(), m_sceneColorRtvIndex, m_renderWidth, m_renderHeight);
+
+        Transition(m_commandList.Get(), m_depthStencilBuffer.Get(), m_depthStencilState, D3D12_RESOURCE_STATE_DEPTH_WRITE);
     }
     LOG("Render: Cloud Pass done");
 
@@ -6331,6 +6612,7 @@ void Renderer::Render(float dt) {
         ID3D12DescriptorHeap* compHeaps[] = { m_mainDescHeap.Get() };
         LOG("Render: Composite - about to set descriptor heaps");
         m_commandList->SetDescriptorHeaps(1, compHeaps);
+        m_commandList->SetGraphicsRootDescriptorTable(8, CloudNoiseTable());
         LOG("Render: Composite - descriptor heaps OK");
 
         // Set CBV at slot 0 (b0 - composite constants if needed, or use dummy)
@@ -6338,8 +6620,6 @@ void Renderer::Render(float dt) {
         SceneConstantBuffer compositeConstants=m_constantBufferData;
         compositeConstants.model=XMMatrixInverse(nullptr,m_viewProj);
         compositeConstants.padLights2=(m_ssgiEnabled && m_ssgiIntensity>0 && (rasterGI || (m_dxrEnabled && m_dxrDevice && !m_pathTracingEnabled))) ? 1.f : 0.f;
-        const UINT64 compositeOffset=UINT64(++currentCbIndex)*cbStride;
-        if(compositeOffset+sizeof(compositeConstants)>32*1024*1024){LOG("Composite constant buffer exhausted");return;}
         memcpy(m_pCbvDataBegin+compositeOffset,&compositeConstants,sizeof(compositeConstants));
         m_commandList->SetGraphicsRootConstantBufferView(0,m_constantBuffer->GetGPUVirtualAddress()+compositeOffset);
         LOG("Render: Composite - CBV OK");
@@ -6404,7 +6684,10 @@ void Renderer::Render(float dt) {
         m_commandList->RSSetViewports(1, &rainViewport);
         m_commandList->RSSetScissorRects(1, &rainScissor);
 
-        rainSys.Render(m_commandList.Get(), m_viewProj, m_constantBufferData.lightColor, lightningFlash, m_camera->GetPosition(), m_constantBufferData.cloudTime, m_constantBufferData.lightDir);
+        rainSys.Render(m_commandList.Get(), m_viewProj,
+            XMFLOAT3(m_constantBufferData.keyLightColor.x, m_constantBufferData.keyLightColor.y, m_constantBufferData.keyLightColor.z), lightningFlash,
+            m_camera->GetPosition(), m_constantBufferData.cloudTime,
+            XMFLOAT3(m_constantBufferData.keyLightDir.x, m_constantBufferData.keyLightDir.y, m_constantBufferData.keyLightDir.z));
 
         Transition(m_commandList.Get(), targetTex, targetState, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     }
@@ -6879,6 +7162,9 @@ void Renderer::BeginUI() {
 void Renderer::Destroy() {
     if(m_textureStreamer)m_textureStreamer->Shutdown();
     if(m_commandQueue&&m_fence)WaitForPreviousFrame();
+    m_megaScratch.Reset();
+    m_megaNativeDevice.Reset();
+    if(m_nvapiInitialized){NvAPI_Unload();m_nvapiInitialized=false;}
     EngineVFX::ParticleSystem::Get().Shutdown();
     ReportBackendStatistics();
     m_pipelineCache.Shutdown();
@@ -6983,14 +7269,45 @@ bool Renderer::ReimportDynamicModel(uint32_t modelId) {
     return false;
 }
 
+void Renderer::ReplaceDynamicGeometry(RenderDynamicModel& model, RenderDynamicModel&& geometry) {
+    RetireMegaGeometry(model);
+    for (const auto& resource : {model.vertexBuffer, model.indexBuffer, model.meshletBuffer,
+                                model.blas, model.blasScratch}) {
+        if (resource) m_retiredResources.push_back(resource);
+    }
+    model.vertexBuffer = std::move(geometry.vertexBuffer);
+    model.vertexBufferView = geometry.vertexBufferView;
+    model.indexBuffer = std::move(geometry.indexBuffer);
+    model.indexBufferView = geometry.indexBufferView;
+    model.indexCount = geometry.indexCount;
+    model.startIndexLocation = 0;
+    model.baseVertexLocation = 0;
+    model.meshletBuffer = std::move(geometry.meshletBuffer);
+    model.meshletCount = geometry.meshletCount;
+    model.streamedGeometry = std::move(geometry.streamedGeometry);
+    model.activeGeometryPages = std::move(geometry.activeGeometryPages);
+    model.numLODs = geometry.numLODs;
+    model.activeLOD = geometry.activeLOD;
+    model.collisionMesh = std::move(geometry.collisionMesh);
+    model.blas.Reset();
+    model.blasScratch.Reset();
+    InvalidateRaytracingScene();
+}
+
 bool Renderer::LoadDynamicRenderModel(const char* filepath, const XMFLOAT3& pos, RenderDynamicModel* existing) {
     if (!m_device || m_deviceRemoved) return false;
 
     std::vector<Renderer::Vertex> verts;
     std::vector<uint32_t> idx;
 
-    std::filesystem::path fp(filepath);
-    std::string ext = fp.extension().string();
+    std::filesystem::path fp=EngineProject::Path(filepath);
+    if(fp.is_relative() && EngineProject::active) {
+        const auto projectPath=EngineProject::current.Root()/fp;
+        std::error_code error;
+        if(std::filesystem::is_regular_file(projectPath,error)) fp=projectPath;
+    }
+    const std::string sourcePath=EngineProject::Utf8(fp);
+    std::string ext = EngineProject::Utf8(fp.extension());
     std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
 
     std::wstring wpath = fp.wstring();
@@ -7021,22 +7338,28 @@ bool Renderer::LoadDynamicRenderModel(const char* filepath, const XMFLOAT3& pos,
             std::string objStr(pakData.begin(), pakData.end());
             parsed = reader.ParseFromString(objStr, "");
         } else {
-            parsed = reader.ParseFromFile(filepath, reader_config);
+            parsed = reader.ParseFromFile(sourcePath, reader_config);
         }
 
         if (parsed) {
             const auto& attrib = reader.GetAttrib();
             const auto& shapes = reader.GetShapes();
+            const int objVertices = static_cast<int>(attrib.vertices.size() / 3);
+            const int objNormals = static_cast<int>(attrib.normals.size() / 3);
 
             for (const auto& shape : shapes) {
                 for (const auto& index : shape.mesh.indices) {
+                    if (index.vertex_index < 0 || index.vertex_index >= objVertices) {
+                        LOG("Renderer: OBJ refers to a missing vertex (" << filepath << ")");
+                        return false;
+                    }
                     Renderer::Vertex v{};
                     v.position = {
                         attrib.vertices[3 * index.vertex_index + 0],
                         attrib.vertices[3 * index.vertex_index + 1],
                         attrib.vertices[3 * index.vertex_index + 2]
                     };
-                    if (index.normal_index >= 0) {
+                    if (index.normal_index >= 0 && index.normal_index < objNormals) {
                         v.normal = {
                             attrib.normals[3 * index.normal_index + 0],
                             attrib.normals[3 * index.normal_index + 1],
@@ -7045,7 +7368,7 @@ bool Renderer::LoadDynamicRenderModel(const char* filepath, const XMFLOAT3& pos,
                     } else {
                         v.normal = {0, 1, 0};
                     }
-                    if (index.texcoord_index >= 0 && index.texcoord_index * 2 + 1 < (int)attrib.texcoords.size()) {
+                    if (index.texcoord_index >= 0 && index.texcoord_index < (int)(attrib.texcoords.size() / 2)) {
                         v.color = {1.0f, 1.0f, attrib.texcoords[2 * index.texcoord_index + 0], 1.0f - attrib.texcoords[2 * index.texcoord_index + 1]};
                     } else {
                         v.color = {1.0f, 1.0f, 0.0f, 0.0f};
@@ -7066,16 +7389,37 @@ bool Renderer::LoadDynamicRenderModel(const char* filepath, const XMFLOAT3& pos,
         if (!pakData.empty()) {
             result = cgltf_parse(&options, pakData.data(), pakData.size(), &data);
         } else {
-            result = cgltf_parse_file(&options, filepath, &data);
+            result = cgltf_parse_file(&options, sourcePath.c_str(), &data);
         }
 
         if (result == cgltf_result_success) {
             const std::unique_ptr<cgltf_data, decltype(&cgltf_free)> document(data, cgltf_free);
-            if (cgltf_load_buffers(&options, data, filepath) != cgltf_result_success ||
+            if (cgltf_load_buffers(&options, data, sourcePath.c_str()) != cgltf_result_success ||
                 cgltf_validate(data) != cgltf_result_success) return false;
 
-            for (size_t i = 0; i < data->meshes_count; ++i) {
-                const auto& mesh = data->meshes[i];
+            // Parts are placed relative to the first one. Files with a single part keep
+            // the scale and axes that existing scenes were built with.
+            std::vector<std::pair<const cgltf_mesh*, XMMATRIX>> parts;
+            for (size_t i = 0; i < data->nodes_count; ++i) {
+                if (!data->nodes[i].mesh) continue;
+                XMFLOAT4X4 world;
+                cgltf_node_transform_world(&data->nodes[i], &world.m[0][0]);
+                parts.emplace_back(data->nodes[i].mesh, XMLoadFloat4x4(&world));
+            }
+            if (parts.empty())
+                for (size_t i = 0; i < data->meshes_count; ++i) parts.emplace_back(&data->meshes[i], XMMatrixIdentity());
+            XMMATRIX toFirst = XMMatrixIdentity();
+            if (!parts.empty()) {
+                const float determinant = XMVectorGetX(XMMatrixDeterminant(parts.front().second));
+                if (std::isfinite(determinant) && std::abs(determinant) > 1e-12f) toFirst = XMMatrixInverse(nullptr, parts.front().second);
+            }
+            for (size_t i = 0; i < parts.size(); ++i) {
+                const auto& mesh = *parts[i].first;
+                const XMMATRIX placement = i == 0 ? XMMatrixIdentity() : parts[i].second * toFirst;
+                const float placementDeterminant = XMVectorGetX(XMMatrixDeterminant(placement));
+                const bool placed = i != 0 && std::isfinite(placementDeterminant) && std::abs(placementDeterminant) > 1e-12f;
+                const XMMATRIX normalPlacement = placed ? XMMatrixTranspose(XMMatrixInverse(nullptr, placement)) : XMMatrixIdentity();
+                const size_t firstIndex = idx.size();
                 for (size_t p = 0; p < mesh.primitives_count; ++p) {
                     const auto& primitive = mesh.primitives[p];
                     if (primitive.type != cgltf_primitive_type_triangles) continue;
@@ -7095,6 +7439,10 @@ bool Renderer::LoadDynamicRenderModel(const char* filepath, const XMFLOAT3& pos,
                         vertex.position = {position[0], position[1], position[2]};
                         vertex.normal = {normal[0], normal[1], normal[2]};
                         vertex.color = {1.f, 1.f, uv[0], uv[1]};
+                        if (placed) {
+                            XMStoreFloat3(&vertex.position, XMVector3TransformCoord(XMLoadFloat3(&vertex.position), placement));
+                            XMStoreFloat3(&vertex.normal, XMVector3Normalize(XMVector3TransformNormal(XMLoadFloat3(&vertex.normal), normalPlacement)));
+                        }
                         verts.push_back(vertex);
                     }
                     const size_t count = primitive.indices ? primitive.indices->count : positions->count;
@@ -7105,6 +7453,9 @@ bool Renderer::LoadDynamicRenderModel(const char* filepath, const XMFLOAT3& pos,
                         idx.push_back(baseVertex + static_cast<uint32_t>(index));
                     }
                 }
+                // A mirrored part needs the opposite winding.
+                if (placed && placementDeterminant < 0)
+                    for (size_t j = firstIndex; j + 2 < idx.size(); j += 3) std::swap(idx[j + 1], idx[j + 2]);
             }
             loadSuccess = true;
         } else {
@@ -7120,14 +7471,29 @@ bool Renderer::LoadDynamicRenderModel(const char* filepath, const XMFLOAT3& pos,
         if (!pakData.empty()) {
             scene = ufbx_load_memory(pakData.data(), pakData.size(), &opts, &error);
         } else {
-            scene = ufbx_load_file(filepath, &opts, &error);
+            scene = ufbx_load_file(sourcePath.c_str(), &opts, &error);
         }
 
         if (scene) {
-            for (size_t mi = 0; mi < scene->meshes.count; ++mi) {
-                ufbx_mesh* mesh = scene->meshes.data[mi];
-                size_t startVert = verts.size();
-                size_t numTris = mesh->num_triangles;
+            // Parts are placed relative to the first one. Files with a single part keep
+            // the scale and axes that existing scenes were built with.
+            struct FbxPart { ufbx_mesh* mesh; ufbx_matrix world; };
+            std::vector<FbxPart> parts;
+            for (size_t mi = 0; mi < scene->meshes.count; ++mi)
+                for (size_t ni = 0; ni < scene->meshes.data[mi]->instances.count; ++ni)
+                    parts.push_back({scene->meshes.data[mi], scene->meshes.data[mi]->instances.data[ni]->geometry_to_world});
+            if (parts.empty())
+                for (size_t mi = 0; mi < scene->meshes.count; ++mi) parts.push_back({scene->meshes.data[mi], ufbx_identity_matrix});
+            ufbx_matrix toFirst = ufbx_identity_matrix;
+            if (!parts.empty() && std::abs(ufbx_matrix_determinant(&parts.front().world)) > 1e-18)
+                toFirst = ufbx_matrix_invert(&parts.front().world);
+            for (size_t part = 0; part < parts.size(); ++part) {
+                ufbx_mesh* mesh = parts[part].mesh;
+                const ufbx_matrix placement = ufbx_matrix_mul(&toFirst, &parts[part].world);
+                const double placementDeterminant = static_cast<double>(ufbx_matrix_determinant(&placement));
+                const bool placed = part != 0 && std::isfinite(placementDeterminant) && std::abs(placementDeterminant) > 1e-18;
+                const ufbx_matrix normalPlacement = placed ? ufbx_matrix_for_normals(&placement) : ufbx_identity_matrix;
+                const size_t firstIndex = idx.size();
                 uint32_t* triIndices = (uint32_t*)malloc(mesh->max_face_triangles * 3 * sizeof(uint32_t));
                 for (size_t fi = 0; fi < mesh->faces.count; ++fi) {
                     ufbx_face face = mesh->faces.data[fi];
@@ -7136,9 +7502,11 @@ bool Renderer::LoadDynamicRenderModel(const char* filepath, const XMFLOAT3& pos,
                         uint32_t index = triIndices[ti];
                         Renderer::Vertex v{};
                         ufbx_vec3 pos = ufbx_get_vertex_vec3(&mesh->vertex_position, index);
+                        if (placed) pos = ufbx_transform_position(&placement, pos);
                         v.position = { (float)pos.x, (float)pos.y, (float)pos.z };
                         if (mesh->vertex_normal.exists) {
                             ufbx_vec3 n = ufbx_get_vertex_vec3(&mesh->vertex_normal, index);
+                            if (placed) n = ufbx_vec3_normalize(ufbx_transform_direction(&normalPlacement, n));
                             v.normal = { (float)n.x, (float)n.y, (float)n.z };
                         } else {
                             v.normal = { 0, 1, 0 };
@@ -7154,6 +7522,9 @@ bool Renderer::LoadDynamicRenderModel(const char* filepath, const XMFLOAT3& pos,
                     }
                 }
                 free(triIndices);
+                // A mirrored part needs the opposite winding.
+                if (placed && placementDeterminant < 0)
+                    for (size_t j = firstIndex; j + 2 < idx.size(); j += 3) std::swap(idx[j + 1], idx[j + 2]);
             }
             ufbx_free_scene(scene);
             loadSuccess = true;
@@ -7169,93 +7540,81 @@ bool Renderer::LoadDynamicRenderModel(const char* filepath, const XMFLOAT3& pos,
         std::any_of(idx.begin(), idx.end(), [&](uint32_t index) { return index >= verts.size(); })) return false;
 
     RenderDynamicModel dm;
-    dm.name = fp.filename().string();
+    dm.name = EngineProject::Utf8(fp.filename());
     {auto base=dm.name;unsigned suffix=2;while(std::any_of(m_dynamicModels.begin(),m_dynamicModels.end(),[&](const auto& model){return model.name==dm.name;}))dm.name=base+" ("+std::to_string(suffix++)+")";}
     dm.filepath = filepath;
     dm.indexCount = (UINT)idx.size();
     dm.position = pos;
     dm.texture = m_defaultTexture;
 
-    const UINT vertexBufferSize = (UINT)(verts.size() * sizeof(Renderer::Vertex));
-    const UINT indexBufferSize  = (UINT)(idx.size()  * sizeof(uint32_t));
+    if (!InitializeStreamedGeometry(dm, verts, idx)) {
+        const UINT vertexBufferSize = (UINT)(verts.size() * sizeof(Renderer::Vertex));
+        const UINT indexBufferSize  = (UINT)(idx.size()  * sizeof(uint32_t));
 
-    D3D12_RESOURCE_DESC vbDesc = {};
-    vbDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    vbDesc.Alignment = 0;
-    vbDesc.Width = vertexBufferSize;
-    vbDesc.Height = 1;
-    vbDesc.DepthOrArraySize = 1;
-    vbDesc.MipLevels = 1;
-    vbDesc.Format = DXGI_FORMAT_UNKNOWN;
-    vbDesc.SampleDesc.Count = 1;
-    vbDesc.SampleDesc.Quality = 0;
-    vbDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    vbDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
+        D3D12_RESOURCE_DESC vbDesc = {};
+        vbDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        vbDesc.Alignment = 0;
+        vbDesc.Width = vertexBufferSize;
+        vbDesc.Height = 1;
+        vbDesc.DepthOrArraySize = 1;
+        vbDesc.MipLevels = 1;
+        vbDesc.Format = DXGI_FORMAT_UNKNOWN;
+        vbDesc.SampleDesc.Count = 1;
+        vbDesc.SampleDesc.Quality = 0;
+        vbDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        vbDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
 
-    if (FAILED(m_device->CreateCommittedResource(
-        &m_heapPropsUpload, D3D12_HEAP_FLAG_NONE, &vbDesc,
-        D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&dm.vertexBuffer)))) return false;
+        if (FAILED(m_device->CreateCommittedResource(
+            &m_heapPropsUpload, D3D12_HEAP_FLAG_NONE, &vbDesc,
+            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&dm.vertexBuffer)))) return false;
 
-    UINT8* pVertexDataBegin;
-    D3D12_RANGE readRange = {0, 0};
-    if (SUCCEEDED(dm.vertexBuffer->Map(0, &readRange, reinterpret_cast<void**>(&pVertexDataBegin)))) {
-        memcpy(pVertexDataBegin, verts.data(), vertexBufferSize);
-        dm.vertexBuffer->Unmap(0, nullptr);
-    } else return false;
+        UINT8* pVertexDataBegin;
+        D3D12_RANGE readRange = {0, 0};
+        if (SUCCEEDED(dm.vertexBuffer->Map(0, &readRange, reinterpret_cast<void**>(&pVertexDataBegin)))) {
+            memcpy(pVertexDataBegin, verts.data(), vertexBufferSize);
+            dm.vertexBuffer->Unmap(0, nullptr);
+        } else return false;
 
-    dm.vertexBufferView.BufferLocation = dm.vertexBuffer->GetGPUVirtualAddress();
-    dm.vertexBufferView.StrideInBytes = sizeof(Renderer::Vertex);
-    dm.vertexBufferView.SizeInBytes = vertexBufferSize;
+        dm.vertexBufferView.BufferLocation = dm.vertexBuffer->GetGPUVirtualAddress();
+        dm.vertexBufferView.StrideInBytes = sizeof(Renderer::Vertex);
+        dm.vertexBufferView.SizeInBytes = vertexBufferSize;
 
-    if (m_dxrDevice && !m_deviceRemoved) {
-        // CreateBLAS/TLAS will be called in the next Render() frame via DoRayTracing
-        // Calling them here during Initialize/LoadScene is unsafe as the command list might be closed.
+        if (m_dxrDevice && !m_deviceRemoved) {
+            // CreateBLAS/TLAS will be called in the next Render() frame via DoRayTracing
+            // Calling them here during Initialize/LoadScene is unsafe as the command list might be closed.
+        }
+
+        D3D12_RESOURCE_DESC ibDesc = vbDesc;
+        ibDesc.Width = indexBufferSize;
+
+        if (FAILED(m_device->CreateCommittedResource(
+            &m_heapPropsUpload, D3D12_HEAP_FLAG_NONE, &ibDesc,
+            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&dm.indexBuffer)))) return false;
+
+        UINT8* pIndexDataBegin;
+        if (SUCCEEDED(dm.indexBuffer->Map(0, &readRange, reinterpret_cast<void**>(&pIndexDataBegin)))) {
+            memcpy(pIndexDataBegin, idx.data(), indexBufferSize);
+            dm.indexBuffer->Unmap(0, nullptr);
+        } else return false;
+
+        dm.indexBufferView.BufferLocation = dm.indexBuffer->GetGPUVirtualAddress();
+        dm.indexBufferView.Format = DXGI_FORMAT_R32_UINT;
+        dm.indexBufferView.SizeInBytes = indexBufferSize;
+
+        std::vector<Renderer::Meshlet> meshlets;
+        BuildMeshlets(verts, idx, meshlets);
+        dm.meshletCount = (UINT)meshlets.size();
+        dm.meshletBuffer = CreateStructuredBuffer(dm.meshletCount, sizeof(Renderer::Meshlet), meshlets.data());
+
+        if (dm.meshletCount && !dm.meshletBuffer) return false;
+
     }
-
-    D3D12_RESOURCE_DESC ibDesc = vbDesc;
-    ibDesc.Width = indexBufferSize;
-
-    if (FAILED(m_device->CreateCommittedResource(
-        &m_heapPropsUpload, D3D12_HEAP_FLAG_NONE, &ibDesc,
-        D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&dm.indexBuffer)))) return false;
-
-    UINT8* pIndexDataBegin;
-    if (SUCCEEDED(dm.indexBuffer->Map(0, &readRange, reinterpret_cast<void**>(&pIndexDataBegin)))) {
-        memcpy(pIndexDataBegin, idx.data(), indexBufferSize);
-        dm.indexBuffer->Unmap(0, nullptr);
-    } else return false;
-
-    dm.indexBufferView.BufferLocation = dm.indexBuffer->GetGPUVirtualAddress();
-    dm.indexBufferView.Format = DXGI_FORMAT_R32_UINT;
-    dm.indexBufferView.SizeInBytes = indexBufferSize;
-
-    std::vector<Renderer::Meshlet> meshlets;
-    BuildMeshlets(verts, idx, meshlets);
-    dm.meshletCount = (UINT)meshlets.size();
-    dm.meshletBuffer = CreateStructuredBuffer(dm.meshletCount, sizeof(Renderer::Meshlet), meshlets.data());
-
-    if (dm.meshletCount && !dm.meshletBuffer) return false;
 
     dm.collisionMesh.vertices.reserve(verts.size());
     for (const auto& vertex : verts) dm.collisionMesh.vertices.push_back(vertex.position);
     dm.collisionMesh.indices = std::move(idx);
     if (existing) {
-        for (const auto& resource : {existing->vertexBuffer, existing->indexBuffer, existing->meshletBuffer,
-                                    existing->blas, existing->blasScratch}) {
-            if (resource) m_retiredResources.push_back(resource);
-        }
-        existing->vertexBuffer = std::move(dm.vertexBuffer);
-        existing->vertexBufferView = dm.vertexBufferView;
-        existing->indexBuffer = std::move(dm.indexBuffer);
-        existing->indexBufferView = dm.indexBufferView;
-        existing->indexCount = dm.indexCount;
-        existing->startIndexLocation = 0;
-        existing->baseVertexLocation = 0;
-        existing->meshletBuffer = std::move(dm.meshletBuffer);
-        existing->meshletCount = dm.meshletCount;
-        existing->collisionMesh = std::move(dm.collisionMesh);
-        existing->blas.Reset();
-        existing->blasScratch.Reset();
+        ReplaceDynamicGeometry(*existing, std::move(dm));
     } else {
         m_dynamicModels.push_back(std::move(dm));
     }
@@ -7347,6 +7706,7 @@ uint32_t Renderer::CreateDynamicClothModel(const std::string& name, const std::v
 bool Renderer::UpdateDynamicModelVertexBuffer(uint32_t modelId, const std::vector<Renderer::Vertex>& vertices) {
     for (auto& dm : m_dynamicModels) {
         if (dm.modelId == modelId) {
+            if (dm.streamedGeometry) return false;
             if (!dm.vertexBuffer) return false;
             UINT64 byteSize = (UINT64)vertices.size() * sizeof(Renderer::Vertex);
             if (dm.vertexBuffer->GetDesc().Width < byteSize) {
@@ -7388,6 +7748,7 @@ bool Renderer::UpdateDynamicModelVertexBuffer(uint32_t modelId, const std::vecto
 bool Renderer::UpdateDynamicModelTopology(uint32_t modelId, const std::vector<Renderer::Vertex>& vertices, const std::vector<uint32_t>& indices) {
     for (auto& dm : m_dynamicModels) {
         if (dm.modelId == modelId) {
+            if (dm.streamedGeometry) return false;
             UpdateDynamicModelVertexBuffer(modelId, vertices);
             UINT64 ibByteSize = (UINT64)indices.size() * sizeof(uint32_t);
             if (!dm.indexBuffer || dm.indexBuffer->GetDesc().Width < ibByteSize) {
@@ -7440,6 +7801,7 @@ bool Renderer::UpdateDynamicModelTopology(uint32_t modelId, const std::vector<Re
 bool Renderer::RemoveDynamicModel(uint32_t modelId) {
     for (auto it = m_dynamicModels.begin(); it != m_dynamicModels.end(); ++it) {
         if (it->modelId == modelId) {
+            RetireMegaGeometry(*it);
             if (it->vertexBuffer) m_retiredResources.push_back(it->vertexBuffer);
             if (it->indexBuffer) m_retiredResources.push_back(it->indexBuffer);
             if (it->meshletBuffer) m_retiredResources.push_back(it->meshletBuffer);
@@ -7489,94 +7851,96 @@ HRESULT Renderer::CreateRootSignature(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC*
 
 
 
-void Renderer::AssignMeshletRange(UINT startIdx, UINT indexCount, const std::vector<Meshlet>& meshlets, UINT& outStart, UINT& outCount) {
-    outStart = 0;
-    outCount = 0;
-    const UINT rangeEnd = startIdx + indexCount;
-    for (UINT i = 0; i < meshlets.size(); ++i) {
-        const Meshlet& m = meshlets[i];
-        if (m.PrimitiveCount == 0) continue;
-        const UINT meshletEnd = m.PrimitiveOffset + m.PrimitiveCount * 3;
-        if (startIdx < meshletEnd && rangeEnd > m.PrimitiveOffset) {
-            if (outCount == 0) outStart = i;
-            outCount++;
+// Spatially order triangles before packing clusters. The original index buffer
+// remains intact for DXR, collision, tessellation and the vertex fallback.
+static void PackGeometryClusters(const std::vector<Renderer::Vertex>& vertices,
+    const std::vector<uint32_t>& indices, uint32_t first, uint32_t count,
+    int32_t base, std::vector<Renderer::Meshlet>& output) {
+    struct Triangle { uint32_t offset, key; XMFLOAT3 center; };
+    std::vector<Triangle> triangles;
+    triangles.reserve(count / 3);
+    XMFLOAT3 low{FLT_MAX, FLT_MAX, FLT_MAX}, high{-FLT_MAX, -FLT_MAX, -FLT_MAX};
+    for (uint32_t i = 0; i + 2 < count; i += 3) {
+        if (uint64_t(first) + i + 2 >= indices.size()) break;
+        XMFLOAT3 center{};
+        bool valid = true;
+        for (uint32_t k = 0; k < 3; ++k) {
+            const int64_t index = int64_t(base) + indices[first + i + k];
+            if (index < 0 || uint64_t(index) >= vertices.size()) { valid = false; break; }
+            const auto& v = vertices[size_t(index)].position;
+            if (!std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.z)) {
+                valid = false; break;
+            }
+            center.x += v.x / 3; center.y += v.y / 3; center.z += v.z / 3;
         }
+        if (!valid) continue;
+        low = {(std::min)(low.x, center.x), (std::min)(low.y, center.y), (std::min)(low.z, center.z)};
+        high = {(std::max)(high.x, center.x), (std::max)(high.y, center.y), (std::max)(high.z, center.z)};
+        triangles.push_back({first + i, 0, center});
     }
-    if (outCount == 0) {
-        outStart = 0;
-        outCount = 1;
+    auto quantize = [](float value, float lo, float hi) {
+        return hi > lo ? uint32_t((std::clamp)((double(value)-lo)/(double(hi)-lo), 0.0, 1.0)*1023) : 0u;
+    };
+    for (auto& triangle : triangles) {
+        const uint32_t x = quantize(triangle.center.x, low.x, high.x);
+        const uint32_t y = quantize(triangle.center.y, low.y, high.y);
+        const uint32_t z = quantize(triangle.center.z, low.z, high.z);
+        for (uint32_t bit = 0; bit < 10; ++bit)
+            triangle.key |= (((x >> bit)&1u) | (((y >> bit)&1u)<<1) | (((z >> bit)&1u)<<2)) << (bit*3);
     }
+    std::stable_sort(triangles.begin(), triangles.end(), [](const Triangle& a, const Triangle& b) {
+        return a.key < b.key;
+    });
+    Renderer::Meshlet cluster{};
+    auto flush = [&]() {
+        if (!cluster.PrimitiveCount) return;
+        for (uint32_t i = 0; i < cluster.VertexCount; ++i) {
+            const auto& v = vertices[size_t(int64_t(base) + cluster.LocalVertices[i])].position;
+            cluster.Center[0] += v.x / cluster.VertexCount;
+            cluster.Center[1] += v.y / cluster.VertexCount;
+            cluster.Center[2] += v.z / cluster.VertexCount;
+        }
+        for (uint32_t i = 0; i < cluster.VertexCount; ++i) {
+            const auto& v = vertices[size_t(int64_t(base) + cluster.LocalVertices[i])].position;
+            const float x=v.x-cluster.Center[0], y=v.y-cluster.Center[1], z=v.z-cluster.Center[2];
+            cluster.Radius = (std::max)(cluster.Radius, std::sqrt(x*x+y*y+z*z));
+        }
+        cluster.ParentID = UINT32_MAX;
+        output.push_back(cluster);
+        cluster = {};
+    };
+    for (const auto& triangle : triangles) {
+        // Reserve three slots conservatively, even if the next triangle shares vertices.
+        if (cluster.PrimitiveCount == 126 || cluster.VertexCount > 61) flush();
+        uint32_t packed = 0;
+        for (uint32_t k = 0; k < 3; ++k) {
+            const uint32_t index = indices[triangle.offset + k];
+            uint32_t local = 0;
+            while (local < cluster.VertexCount && cluster.LocalVertices[local] != index) ++local;
+            if (local == cluster.VertexCount) cluster.LocalVertices[cluster.VertexCount++] = index;
+            packed |= local << (k*8);
+        }
+        cluster.PackedTriangles[cluster.PrimitiveCount++] = packed;
+    }
+    flush();
 }
 
 void Renderer::UpdateModelMeshletRanges() {
     m_cpuMeshlets.clear();
-    const uint32_t maxPrimitives = 42; // 42 triangles per meshlet
-
+    std::map<std::tuple<UINT, UINT, INT>, std::pair<UINT, UINT>> sharedRanges;
     for (auto& model : m_models) {
-        if (model.indexCount == 0) {
-            model.meshletStart = 0;
-            model.meshletCount = 0;
-            continue;
+        const auto key = std::make_tuple(model.startIndexLocation, model.indexCount, model.baseVertexLocation);
+        auto [entry, inserted] = sharedRanges.try_emplace(key);
+        if (inserted) {
+            entry->second.first = UINT(m_cpuMeshlets.size());
+            PackGeometryClusters(m_staticVertices, m_staticIndices, model.startIndexLocation,
+                model.indexCount, model.baseVertexLocation, m_cpuMeshlets);
+            entry->second.second = UINT(m_cpuMeshlets.size()) - entry->second.first;
         }
-
-        model.meshletStart = (UINT)m_cpuMeshlets.size();
-        model.meshletCount = 0;
-
-        for (uint32_t i = 0; i < model.indexCount; i += maxPrimitives * 3) {
-            Renderer::Meshlet m = {};
-            m.PrimitiveOffset = model.startIndexLocation + i;
-            m.PrimitiveCount = (std::min)(maxPrimitives, (uint32_t)(model.indexCount - i) / 3);
-            m.LODError = 0.0f;
-            m.MaxParentError = 0.1f;
-            m.ParentID = 0xFFFFFFFF;
-            m.ConeCutoff = 1.0f;
-            m.ConeNormal = { 0.0f, 1.0f, 0.0f };
-
-            // Calculate bounding center & radius
-            XMFLOAT3 center = { 0.0f, 0.0f, 0.0f };
-            float count = 0.0f;
-            for (uint32_t p = 0; p < m.PrimitiveCount; ++p) {
-                for (int k = 0; k < 3; ++k) {
-                    if (m.PrimitiveOffset + p * 3 + k < m_staticIndices.size()) {
-                        uint32_t localIdx = m_staticIndices[m.PrimitiveOffset + p * 3 + k];
-                        uint32_t globalV = (uint32_t)(model.baseVertexLocation + localIdx);
-                        if (globalV < m_staticVertices.size()) {
-                            center.x += m_staticVertices[globalV].position.x;
-                            center.y += m_staticVertices[globalV].position.y;
-                            center.z += m_staticVertices[globalV].position.z;
-                            count += 1.0f;
-                        }
-                    }
-                }
-            }
-            if (count > 0.0f) {
-                center.x /= count; center.y /= count; center.z /= count;
-            }
-            m.Center[0] = center.x; m.Center[1] = center.y; m.Center[2] = center.z;
-
-            float maxDistSq = 0.0f;
-            for (uint32_t p = 0; p < m.PrimitiveCount; ++p) {
-                for (int k = 0; k < 3; ++k) {
-                    if (m.PrimitiveOffset + p * 3 + k < m_staticIndices.size()) {
-                        uint32_t localIdx = m_staticIndices[m.PrimitiveOffset + p * 3 + k];
-                        uint32_t globalV = (uint32_t)(model.baseVertexLocation + localIdx);
-                        if (globalV < m_staticVertices.size()) {
-                            float dx = m_staticVertices[globalV].position.x - center.x;
-                            float dy = m_staticVertices[globalV].position.y - center.y;
-                            float dz = m_staticVertices[globalV].position.z - center.z;
-                            maxDistSq = (std::max)(maxDistSq, dx*dx + dy*dy + dz*dz);
-                        }
-                    }
-                }
-            }
-            m.Radius = std::sqrt(maxDistSq);
-
-            m_cpuMeshlets.push_back(m);
-            model.meshletCount++;
-        }
+        model.meshletStart = entry->second.first;
+        model.meshletCount = entry->second.second;
     }
-
-    m_meshletCount = (uint32_t)m_cpuMeshlets.size();
+    m_meshletCount = uint32_t(m_cpuMeshlets.size());
     if (m_meshletCount > 0) {
         if (m_meshletsBuffer) m_retiredResources.push_back(m_meshletsBuffer);
         m_meshletsBuffer = CreateStructuredBuffer(m_meshletCount, sizeof(Renderer::Meshlet), m_cpuMeshlets.data());
@@ -7584,81 +7948,13 @@ void Renderer::UpdateModelMeshletRanges() {
     m_rtSceneDirty = true;
 }
 
-void Renderer::BuildMeshlets(const std::vector<Renderer::Vertex>& vertices, const std::vector<uint32_t>& indices, std::vector<Renderer::Meshlet>& outMeshlets) {
-    const uint32_t maxPrimitives = 42; // 42 triangles * 3 = 126 vertices (optimal packing for 128-thread GPU mesh shader)
-    uint32_t leafCount = 0;
-
-    // --- Level 0: Leaf Clusters ---
-    for (uint32_t i = 0; i < indices.size(); i += maxPrimitives * 3) {
-        Renderer::Meshlet m = {};
-        m.PrimitiveOffset = i;
-        m.PrimitiveCount = (std::min)(maxPrimitives, (uint32_t)(indices.size() - i) / 3);
-        m.LODError = 0.0f; 
-        m.MaxParentError = 0.1f; 
-        
-        XMFLOAT3 center = {0,0,0};
-        float count = 0;
-        for (uint32_t p = 0; p < m.PrimitiveCount; ++p) {
-            for (int k = 0; k < 3; ++k) {
-                uint32_t idx = indices[i + p * 3 + k];
-                center.x += vertices[idx].position.x;
-                center.y += vertices[idx].position.y;
-                center.z += vertices[idx].position.z;
-                count += 1.0f;
-            }
-        }
-        if (count > 0) {
-            center.x /= count; center.y /= count; center.z /= count;
-        }
-        m.Center[0] = center.x; m.Center[1] = center.y; m.Center[2] = center.z;
-
-        float maxDistSq = 0;
-        for (uint32_t p = 0; p < m.PrimitiveCount; ++p) {
-            for (int k = 0; k < 3; ++k) {
-                uint32_t idx = indices[i + p * 3 + k];
-                float dx = vertices[idx].position.x - center.x;
-                float dy = vertices[idx].position.y - center.y;
-                float dz = vertices[idx].position.z - center.z;
-                maxDistSq = (std::max)(maxDistSq, dx*dx + dy*dy + dz*dz);
-            }
-        }
-        m.Radius = sqrtf(maxDistSq);
-        m.ParentID = 0xFFFFFFFF; 
-
-        // Calculate Normal Cone
-        XMVECTOR avgNormal = XMVectorSet(0,0,0,0);
-        for (uint32_t p = 0; p < m.PrimitiveCount; ++p) {
-            uint32_t i0 = indices[m.PrimitiveOffset + p * 3 + 0];
-            uint32_t i1 = indices[m.PrimitiveOffset + p * 3 + 1];
-            uint32_t i2 = indices[m.PrimitiveOffset + p * 3 + 2];
-            XMVECTOR v0 = XMLoadFloat3(&vertices[i0].position);
-            XMVECTOR v1 = XMLoadFloat3(&vertices[i1].position);
-            XMVECTOR v2 = XMLoadFloat3(&vertices[i2].position);
-            XMVECTOR n = XMVector3Normalize(XMVector3Cross(v1 - v0, v2 - v0));
-            avgNormal += n;
-        }
-        avgNormal = XMVector3Normalize(avgNormal);
-        XMStoreFloat3(&m.ConeNormal, avgNormal);
-
-        float minDot = 1.0f;
-        for (uint32_t p = 0; p < m.PrimitiveCount; ++p) {
-            uint32_t i0 = indices[m.PrimitiveOffset + p * 3 + 0];
-            uint32_t i1 = indices[m.PrimitiveOffset + p * 3 + 1];
-            uint32_t i2 = indices[m.PrimitiveOffset + p * 3 + 2];
-            XMVECTOR v0 = XMLoadFloat3(&vertices[i0].position);
-            XMVECTOR v1 = XMLoadFloat3(&vertices[i1].position);
-            XMVECTOR v2 = XMLoadFloat3(&vertices[i2].position);
-            XMVECTOR n = XMVector3Normalize(XMVector3Cross(v1 - v0, v2 - v0));
-            float d; XMStoreFloat(&d, XMVector3Dot(avgNormal, n));
-            minDot = (std::min)(minDot, d);
-        }
-        m.ConeCutoff = minDot;
-
-        leafCount++;
-        outMeshlets.push_back(m);
-    }
-
+void Renderer::BuildMeshlets(const std::vector<Renderer::Vertex>& vertices,
+    const std::vector<uint32_t>& indices, std::vector<Renderer::Meshlet>& outMeshlets) {
+    outMeshlets.clear();
+    PackGeometryClusters(vertices, indices, 0, uint32_t(indices.size()), 0, outMeshlets);
 }
+
+#include "GeometryStreaming.inl"
 
 ComPtr<ID3D12Resource> Renderer::CreateStructuredBuffer(uint32_t count, uint32_t stride, const void* data) {
     UINT64 size = (UINT64)count * stride;
@@ -7687,7 +7983,7 @@ ComPtr<ID3D12Resource> Renderer::CreateStructuredBuffer(uint32_t count, uint32_t
         if (SUCCEEDED(buffer->Map(0, &readRange, &pMapped))) {
             memcpy(pMapped, data, size);
             buffer->Unmap(0, nullptr);
-        }
+        } else return nullptr;
     }
     return buffer;
 }
@@ -7729,6 +8025,57 @@ void Renderer::ApplyReflections(ID3D12GraphicsCommandList* commandList) {
     m_reflectionTextureState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 }
 
+D3D12_GPU_DESCRIPTOR_HANDLE Renderer::CloudNoiseTable() const {
+    auto handle = m_mainDescHeap->GetGPUDescriptorHandleForHeapStart();
+    handle.ptr += UINT64(CloudNoiseSrvIndex) * m_cbvSrvDescriptorSize;
+    return handle;
+}
+
+// Records the upload on the command list that Initialize executes.
+bool Renderer::CreateCloudNoiseTexture(const std::vector<std::vector<uint8_t>>& mips) {
+    const auto format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    D3D12_SHADER_RESOURCE_VIEW_DESC srv = {};
+    srv.Format = format;
+    srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+    srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srv.Texture3D.MipLevels = static_cast<UINT>(mips.size());
+    auto handle = m_mainDescHeap->GetCPUDescriptorHandleForHeapStart();
+    handle.ptr += SIZE_T(CloudNoiseSrvIndex) * m_cbvSrvDescriptorSize;
+    m_device->CreateShaderResourceView(nullptr, &srv, handle); // reads as zero if the texture fails
+
+    const auto desc = CD3DX12_RESOURCE_DESC::Tex3D(format, CloudNoise::Size, CloudNoise::Size, CloudNoise::Size, static_cast<UINT16>(mips.size()));
+    ComPtr<ID3D12Resource> texture;
+    if (FAILED(m_device->CreateCommittedResource(&m_heapPropsDefault, D3D12_HEAP_FLAG_NONE, &desc,
+        D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&texture)))) return false;
+
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprints[CloudNoise::Mips];
+    UINT64 uploadSize = 0;
+    m_device->GetCopyableFootprints(&desc, 0, static_cast<UINT>(mips.size()), 0, footprints, nullptr, nullptr, &uploadSize);
+    const CD3DX12_HEAP_PROPERTIES uploadHeap(D3D12_HEAP_TYPE_UPLOAD);
+    const auto uploadDesc = CD3DX12_RESOURCE_DESC::Buffer(uploadSize);
+    uint8_t* mapped = nullptr;
+    const CD3DX12_RANGE unread(0, 0);
+    if (FAILED(m_device->CreateCommittedResource(&uploadHeap, D3D12_HEAP_FLAG_NONE, &uploadDesc,
+            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&m_cloudNoiseUpload))) ||
+        FAILED(m_cloudNoiseUpload->Map(0, &unread, reinterpret_cast<void**>(&mapped)))) return false;
+    for (UINT level = 0; level < mips.size(); ++level) {
+        const auto& target = footprints[level];
+        const size_t size = target.Footprint.Width, row = size * 4;
+        for (size_t z = 0; z < size; ++z) for (size_t y = 0; y < size; ++y)
+            memcpy(mapped + target.Offset + (z * size + y) * target.Footprint.RowPitch, mips[level].data() + (z * size + y) * row, row);
+        const CD3DX12_TEXTURE_COPY_LOCATION to(texture.Get(), level), from(m_cloudNoiseUpload.Get(), target);
+        m_commandList->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+    }
+    m_cloudNoiseUpload->Unmap(0, nullptr);
+    const auto ready = CD3DX12_RESOURCE_BARRIER::Transition(texture.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    m_commandList->ResourceBarrier(1, &ready);
+    m_device->CreateShaderResourceView(texture.Get(), &srv, handle);
+    texture->SetName(L"Cloud Noise");
+    m_cloudNoiseTexture = texture;
+    return true;
+}
+
 void Renderer::ApplyVolumetricFog(ID3D12GraphicsCommandList* commandList) {
     if (!m_volumetricFogEnabled || !m_volumetricFogInjectPipelineState) return;
     // Guard against null resources (creation may have failed during Resize)
@@ -7751,6 +8098,7 @@ void Renderer::ApplyVolumetricFog(ID3D12GraphicsCommandList* commandList) {
     m_volumetricFogAccumulationState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
 
     commandList->SetComputeRootSignature(m_volumetricFogRootSignature.Get());
+    commandList->SetComputeRootDescriptorTable(3, CloudNoiseTable());
 
     // 1. Injection Pass
     commandList->SetPipelineState(m_volumetricFogInjectPipelineState.Get());
@@ -8037,6 +8385,11 @@ uint64_t Renderer::GetEditorTextureId(const std::shared_ptr<Texture>& texture){
 #if defined(_WIN32) && !defined(ENGINE_RELEASE)
     if(!texture||texture->GetState()!=TextureState::Ready||!texture->GetResource()||!m_imguiSrvHeap)return 0;
     auto it=std::find(m_editorPreviewTextures.begin(),m_editorPreviewTextures.end(),texture);
+    if(it==m_editorPreviewTextures.end()){
+        // Slots of released textures are empty and can be used again.
+        it=std::find(m_editorPreviewTextures.begin(),m_editorPreviewTextures.end(),nullptr);
+        if(it!=m_editorPreviewTextures.end())*it=texture;
+    }
     if(it==m_editorPreviewTextures.end()){
         if(m_editorPreviewTextures.size()>=1023)return 0;
         m_editorPreviewTextures.push_back(texture);it=m_editorPreviewTextures.end()-1;

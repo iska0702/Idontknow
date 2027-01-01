@@ -65,6 +65,13 @@ struct SceneConstantBuffer {
     float    padLights2;
     PointLightData pointLights[16];
     SpotLightData  spotLights[16];
+    row_major float4x4 previousModel;
+    row_major float4x4 spotShadowViewProj[2];
+    float4 spotShadowIndices;
+    row_major float4x4 pointShadowViewProj[12];
+    float4 pointShadowParams;
+    float4 keyLightDir;   // sun by day, moon at night
+    float4 keyLightColor; // a: moonlight
 };
 
 ConstantBuffer<SceneConstantBuffer> g_Constants : register(b0);
@@ -115,8 +122,8 @@ float4 PSMain(VertexOut pin) : SV_Target {
             float ao = saturate(ssao);
             // DXR replaces the raster color, and fully unoccluded pixels need no subtraction.
             [branch] if (rt.a <= 0.5f && ao < 1.0f) {
-                float cloud = GetCloudShadow(position, g_Constants.lightDir, g_Constants.cloudTime, g_Constants.cloudDensity);
-                float3 ambient = DiffuseEnvironment(normal, diffuse.rgb, g_Constants.lightDir, g_Constants.lightColor)
+                float cloud = GetCloudShadow(position, g_Constants.keyLightDir.xyz, g_Constants.cloudTime, g_Constants.cloudDensity);
+                float3 ambient = DiffuseEnvironment(normal, diffuse.rgb, g_Constants.lightDir, g_Constants.lightColor, g_Constants.keyLightColor.a)
                     * diffuse.a * lerp(.70f, 1.f, cloud);
                 color -= min(scene, ambient) * (1.0f - ao);
             }

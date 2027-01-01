@@ -9,6 +9,10 @@
 #include <filesystem>
 #include <iostream>
 #include <algorithm>
+#include <cfloat>
+#include <string_view>
+#include <unordered_map>
+#include "Core/Project.h"
 
 namespace EngineAnim {
 
@@ -150,50 +154,147 @@ void CharacterAsset::InitializeDefaultSlots() {
     AddSlot("DIRECTION CHANGES", "Sprint -> Stop");
 }
 
-std::shared_ptr<CharacterAsset> CharacterAsset::ImportFromFBX(const std::string& fbxPath, Renderer* renderer) {
-    if (!renderer) return nullptr;
-
-    std::filesystem::path srcPath(fbxPath);
-    std::string charName = srcPath.stem().string();
-    if (charName.empty()) charName = "Character";
-
-    // 1. Copy FBX to Content/Characters/<name>/<name>.fbx
-    std::string destDir = EnginePlatform::PlatformUtils::ResolveContentPath("Characters/" + charName);
-    std::filesystem::create_directories(destDir);
-    std::string destFbx = destDir + "/" + srcPath.filename().string();
+static std::string ProjectRelativePath(const std::string& path) {
+    if (!EngineProject::active) return path;
     std::error_code ec;
-    std::filesystem::copy_file(fbxPath, destFbx, std::filesystem::copy_options::overwrite_existing, ec);
+    const auto relative = std::filesystem::relative(EngineProject::Path(path), EngineProject::current.Root(), ec);
+    return ec || relative.empty() || *relative.begin() == ".." ? path : EngineProject::Utf8(relative.generic_u8string());
+}
 
-    auto character = std::make_shared<CharacterAsset>();
-    character->m_name = charName;
-    character->m_sourceFbxPath = destFbx;
+#if defined(_WIN32)
+static bool CreateSkinnedGeometry(Renderer* renderer, SkinnedMesh& mesh, const OzzSkeleton& skeleton, Renderer::RenderDynamicModel& dm) {
+    const UINT vertexBufferSize = (UINT)(mesh.GetVertexCount() * sizeof(Renderer::Vertex));
+    const UINT indexBufferSize  = (UINT)(mesh.GetIndexCount()  * sizeof(uint32_t));
 
-    // 2. Extract Skeleton
-    std::string ozzSkelDir = EnginePlatform::PlatformUtils::ResolveContentPath("Ozz/Characters/" + charName);
-    std::filesystem::create_directories(ozzSkelDir);
-    std::string ozzSkelPath = ozzSkelDir + "/skeleton.ozz";
+    D3D12_RESOURCE_DESC vbDesc = {};
+    vbDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    vbDesc.Alignment = 0;
+    vbDesc.Width = vertexBufferSize;
+    vbDesc.Height = 1;
+    vbDesc.DepthOrArraySize = 1;
+    vbDesc.MipLevels = 1;
+    vbDesc.Format = DXGI_FORMAT_UNKNOWN;
+    vbDesc.SampleDesc.Count = 1;
+    vbDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    vbDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
 
-    if (!OzzImporter::ConvertFBXToOzzSkeleton(destFbx, ozzSkelPath, character->m_skeleton)) {
-        return nullptr;
+    auto uploadHeapProps = renderer->GetUploadHeapProps();
+
+    if (FAILED(renderer->GetDevice()->CreateCommittedResource(
+        &uploadHeapProps, D3D12_HEAP_FLAG_NONE, &vbDesc,
+        D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&dm.vertexBuffer)))) {
+        return false;
     }
 
-    character->RunBoneRecognition();
+    D3D12_RESOURCE_DESC ibDesc = vbDesc;
+    ibDesc.Width = indexBufferSize;
 
-    // 3. Extract Skinned Mesh with ufbx
+    if (FAILED(renderer->GetDevice()->CreateCommittedResource(
+        &uploadHeapProps, D3D12_HEAP_FLAG_NONE, &ibDesc,
+        D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&dm.indexBuffer)))) {
+        return false;
+    }
+
+    // Upload index buffer
+    void* pIdxData = nullptr;
+    D3D12_RANGE readRange = { 0, 0 };
+    if (SUCCEEDED(dm.indexBuffer->Map(0, &readRange, &pIdxData)) && pIdxData) {
+        std::memcpy(pIdxData, mesh.GetIndices().data(), indexBufferSize);
+        dm.indexBuffer->Unmap(0, nullptr);
+    }
+
+    // Initial vertex deform & upload
+    mesh.Deform(skeleton.GetBindPoseModelMatrices());
+    mesh.UploadToVertexBuffer(dm.vertexBuffer.Get());
+
+    dm.vertexBufferView.BufferLocation = dm.vertexBuffer->GetGPUVirtualAddress();
+    dm.vertexBufferView.StrideInBytes = sizeof(Renderer::Vertex);
+    dm.vertexBufferView.SizeInBytes = vertexBufferSize;
+
+    dm.indexBufferView.BufferLocation = dm.indexBuffer->GetGPUVirtualAddress();
+    dm.indexBufferView.Format = DXGI_FORMAT_R32_UINT;
+    dm.indexBufferView.SizeInBytes = indexBufferSize;
+
+    // Create Meshlets for DirectX 12 Mesh Shader Pipeline
+    std::vector<Renderer::Meshlet> meshlets;
+    renderer->BuildMeshlets(mesh.GetDeformedVertices(), mesh.GetIndices(), meshlets);
+    // Skinning can move vertices outside bind-pose bounds.
+    for (auto& cluster : meshlets) cluster.Radius = -1.0f;
+    dm.meshletCount = UINT(meshlets.size());
+    if (!dm.meshletCount) return false;
+
+    UINT meshletBufferSize = (UINT)(meshlets.size() * sizeof(Renderer::Meshlet));
+    D3D12_RESOURCE_DESC mbDesc = vbDesc;
+    mbDesc.Width = meshletBufferSize;
+    renderer->GetDevice()->CreateCommittedResource(
+        &uploadHeapProps, D3D12_HEAP_FLAG_NONE, &mbDesc,
+        D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&dm.meshletBuffer));
+
+    void* pMbData = nullptr;
+    if (dm.meshletBuffer && SUCCEEDED(dm.meshletBuffer->Map(0, &readRange, &pMbData)) && pMbData) {
+        std::memcpy(pMbData, meshlets.data(), meshletBufferSize);
+        dm.meshletBuffer->Unmap(0, nullptr);
+    }
+
+    if (!dm.meshletBuffer) return false;
+    dm.collisionMesh.vertices.reserve(mesh.GetVertexCount());
+    for (const auto& vertex : mesh.GetDeformedVertices()) dm.collisionMesh.vertices.push_back(vertex.position);
+    dm.collisionMesh.indices = mesh.GetIndices();
+    return true;
+}
+
+bool CharacterAsset::InstallGeometry(Renderer* renderer, uint32_t modelId) {
+    auto& models = renderer->GetDynamicModels();
+    const auto model = std::find_if(models.begin(), models.end(), [&](const auto& item) { return item.modelId == modelId; });
+    if (model == models.end()) return false;
+    Renderer::RenderDynamicModel geometry;
+    geometry.indexCount = (UINT)m_mesh.GetIndexCount();
+    if (!CreateSkinnedGeometry(renderer, m_mesh, m_skeleton, geometry)) return false;
+    renderer->ReplaceDynamicGeometry(*model, std::move(geometry));
+    renderModelId = deformableModelId = modelId;
+    m_uploadedModelId = 0;
+    return true;
+}
+
+std::shared_ptr<CharacterAsset> CharacterAsset::AttachToModel(uint32_t modelId, Renderer* renderer) {
+    auto& models = renderer->GetDynamicModels();
+    const auto model = std::find_if(models.begin(), models.end(), [&](const auto& item) { return item.modelId == modelId; });
+    if (model == models.end()) return nullptr;
+    auto path = EngineProject::Path(model->filepath);
+    if (path.is_relative() && EngineProject::active) path = EngineProject::current.Root() / path;
+    const auto source = EngineProject::Utf8(path);
+
+    auto character = std::make_shared<CharacterAsset>();
+    character->m_name = EngineProject::Utf8(path.stem());
+    character->m_sourceFbxPath = model->filepath;
+    if (!OzzImporter::ExtractSkeletonFromFBX(source, character->m_skeleton)) return nullptr;
+    if (!character->LoadSkinnedMesh(source, true)) return nullptr;
+    character->RunBoneRecognition();
+    character->SetupMotionMapping();
+    character->m_controller.worldPosition = Vec3(model->position.x, model->position.y, model->position.z);
+    if (!character->InstallGeometry(renderer, modelId)) return nullptr;
+    return character;
+}
+#endif
+
+bool CharacterAsset::LoadSkinnedMesh(const std::string& fbxPath, bool requireSkin) {
     ufbx_load_opts opts = {};
     opts.target_axes = ufbx_axes_right_handed_y_up;
     opts.target_unit_meters = 1.0f;
     ufbx_error error;
-    ufbx_scene* scene = ufbx_load_file(destFbx.c_str(), &opts, &error);
-    if (!scene) return nullptr;
+    ufbx_scene* scene = ufbx_load_file(fbxPath.c_str(), &opts, &error);
+    if (!scene) return false;
+    if (requireSkin && scene->skin_deformers.count == 0) {
+        ufbx_free_scene(scene);
+        return false;
+    }
 
     std::vector<SkinnedVertex> skinnedVerts;
     std::vector<uint32_t> indices;
+    std::unordered_map<std::string, uint32_t> welded;
 
     for (size_t mi = 0; mi < scene->meshes.count; ++mi) {
         ufbx_mesh* mesh = scene->meshes.data[mi];
-        size_t startVert = skinnedVerts.size();
-        size_t numTris = mesh->num_triangles;
         uint32_t* triIndices = (uint32_t*)malloc(mesh->max_face_triangles * 3 * sizeof(uint32_t));
 
         ufbx_skin_deformer* skin = (mesh->skin_deformers.count > 0) ? mesh->skin_deformers.data[0] : nullptr;
@@ -224,8 +325,10 @@ std::shared_ptr<CharacterAsset> CharacterAsset::ImportFromFBX(const std::string&
                 }
 
                 // Bone skinning weights
-                if (skin && index < skin->vertices.count) {
-                    ufbx_skin_vertex skinVert = skin->vertices.data[index];
+                // Skin weights are stored per vertex, while index names a face corner.
+                const uint32_t vertexIndex = index < mesh->vertex_indices.count ? mesh->vertex_indices.data[index] : UFBX_NO_INDEX;
+                if (skin && vertexIndex < skin->vertices.count) {
+                    ufbx_skin_vertex skinVert = skin->vertices.data[vertexIndex];
                     float totalWeight = 0.0f;
                     int numWeights = (std::min)(4, (int)skinVert.num_weights);
 
@@ -233,7 +336,7 @@ std::shared_ptr<CharacterAsset> CharacterAsset::ImportFromFBX(const std::string&
                         ufbx_skin_weight sw = skin->weights.data[skinVert.weight_begin + w];
                         ufbx_skin_cluster* cluster = skin->clusters.data[sw.cluster_index];
                         if (cluster && cluster->bone_node) {
-                            int boneIdx = character->m_skeleton.FindJointIndex(cluster->bone_node->name.data);
+                            int boneIdx = m_skeleton.FindJointIndex(cluster->bone_node->name.data);
                             sv.boneIndices[w] = (boneIdx >= 0) ? (uint16_t)boneIdx : 0;
                             sv.boneWeights[w] = (float)sw.weight;
                             totalWeight += (float)sw.weight;
@@ -252,129 +355,35 @@ std::shared_ptr<CharacterAsset> CharacterAsset::ImportFromFBX(const std::string&
                     sv.boneIndices[0] = 0;
                 }
 
-                skinnedVerts.push_back(sv);
-                indices.push_back(static_cast<uint32_t>(skinnedVerts.size() - 1));
+                // Corners that share every attribute are one vertex: skinning runs on the CPU.
+                const std::string_view key(reinterpret_cast<const char*>(&sv), sizeof(sv));
+                const auto [known, added] = welded.try_emplace(std::string(key), static_cast<uint32_t>(skinnedVerts.size()));
+                if (added) skinnedVerts.push_back(sv);
+                indices.push_back(known->second);
             }
         }
         free(triIndices);
     }
     ufbx_free_scene(scene);
 
-    if (skinnedVerts.empty() || indices.empty()) return nullptr;
+    if (skinnedVerts.empty() || indices.empty()) return false;
 
-    character->m_mesh.SetData(std::move(skinnedVerts), std::move(indices), character->m_skeleton.GetInverseBindPoseMatrices());
-
-    // 4. Register dynamic render model with Renderer
-    XMFLOAT3 spawnPos = renderer->GetCamera() ? renderer->GetCamera()->GetPosition() : XMFLOAT3(0, 0, 0);
-    spawnPos.y = 0.0f;
-
-    Renderer::RenderDynamicModel dm;
-    dm.name = charName;
-    dm.filepath = destFbx;
-    dm.indexCount = (UINT)character->m_mesh.GetIndexCount();
-    dm.position = spawnPos;
-    dm.texture = renderer->GetDefaultTexture();
-    dm.material.preset = Renderer::MaterialPreset::Custom;
-    dm.material.albedo = XMFLOAT3(0.85f, 0.85f, 0.85f);
-    dm.material.roughness = 0.6f;
-    dm.material.metallic = 0.0f;
-
-#if defined(_WIN32)
-    const UINT vertexBufferSize = (UINT)(character->m_mesh.GetVertexCount() * sizeof(Renderer::Vertex));
-    const UINT indexBufferSize  = (UINT)(character->m_mesh.GetIndexCount()  * sizeof(uint32_t));
-
-    D3D12_RESOURCE_DESC vbDesc = {};
-    vbDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    vbDesc.Alignment = 0;
-    vbDesc.Width = vertexBufferSize;
-    vbDesc.Height = 1;
-    vbDesc.DepthOrArraySize = 1;
-    vbDesc.MipLevels = 1;
-    vbDesc.Format = DXGI_FORMAT_UNKNOWN;
-    vbDesc.SampleDesc.Count = 1;
-    vbDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    vbDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
-
-    auto uploadHeapProps = renderer->GetUploadHeapProps();
-
-    if (FAILED(renderer->GetDevice()->CreateCommittedResource(
-        &uploadHeapProps, D3D12_HEAP_FLAG_NONE, &vbDesc,
-        D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&dm.vertexBuffer)))) {
-        return nullptr;
+    float low = FLT_MAX, high = -FLT_MAX;
+    for (const auto& vertex : skinnedVerts) {
+        low = (std::min)(low, vertex.position.y);
+        high = (std::max)(high, vertex.position.y);
     }
+    m_height = high - low;
+    m_mesh.SetData(std::move(skinnedVerts), std::move(indices), m_skeleton.GetInverseBindPoseMatrices());
+    return true;
+}
 
-    D3D12_RESOURCE_DESC ibDesc = vbDesc;
-    ibDesc.Width = indexBufferSize;
-
-    if (FAILED(renderer->GetDevice()->CreateCommittedResource(
-        &uploadHeapProps, D3D12_HEAP_FLAG_NONE, &ibDesc,
-        D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&dm.indexBuffer)))) {
-        return nullptr;
-    }
-
-    // Upload index buffer
-    void* pIdxData = nullptr;
-    D3D12_RANGE readRange = { 0, 0 };
-    if (SUCCEEDED(dm.indexBuffer->Map(0, &readRange, &pIdxData)) && pIdxData) {
-        std::memcpy(pIdxData, character->m_mesh.GetIndices().data(), indexBufferSize);
-        dm.indexBuffer->Unmap(0, nullptr);
-    }
-
-    // Initial vertex deform & upload
-    character->m_mesh.Deform(character->m_skeleton.GetBindPoseModelMatrices());
-    character->m_mesh.UploadToVertexBuffer(dm.vertexBuffer.Get());
-
-    dm.vertexBufferView.BufferLocation = dm.vertexBuffer->GetGPUVirtualAddress();
-    dm.vertexBufferView.StrideInBytes = sizeof(Renderer::Vertex);
-    dm.vertexBufferView.SizeInBytes = vertexBufferSize;
-
-    dm.indexBufferView.BufferLocation = dm.indexBuffer->GetGPUVirtualAddress();
-    dm.indexBufferView.Format = DXGI_FORMAT_R32_UINT;
-    dm.indexBufferView.SizeInBytes = indexBufferSize;
-
-    // Create Meshlets for DirectX 12 Mesh Shader Pipeline
-    dm.meshletCount = ((UINT)character->m_mesh.GetIndexCount() / 3 + 31) / 32;
-    std::vector<Renderer::Meshlet> meshlets(dm.meshletCount);
-    for (UINT i = 0; i < dm.meshletCount; ++i) {
-        meshlets[i].PrimitiveOffset = i * 32 * 3;
-        meshlets[i].PrimitiveCount = (std::min)(32u, (UINT)(character->m_mesh.GetIndexCount() / 3 - i * 32));
-        meshlets[i].VertexOffset = 0;
-        meshlets[i].VertexCount = (UINT)character->m_mesh.GetVertexCount();
-        meshlets[i].Radius = 5.0f;
-        meshlets[i].LODError = 0.0f;
-        meshlets[i].MaxParentError = 0.0f;
-        meshlets[i].ParentID = 0;
-    }
-
-    UINT meshletBufferSize = (UINT)(meshlets.size() * sizeof(Renderer::Meshlet));
-    D3D12_RESOURCE_DESC mbDesc = vbDesc;
-    mbDesc.Width = meshletBufferSize;
-    renderer->GetDevice()->CreateCommittedResource(
-        &uploadHeapProps, D3D12_HEAP_FLAG_NONE, &mbDesc,
-        D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&dm.meshletBuffer));
-
-    void* pMbData = nullptr;
-    if (dm.meshletBuffer && SUCCEEDED(dm.meshletBuffer->Map(0, &readRange, &pMbData)) && pMbData) {
-        std::memcpy(pMbData, meshlets.data(), meshletBufferSize);
-        dm.meshletBuffer->Unmap(0, nullptr);
-    }
-
-    auto& dynModels = renderer->GetDynamicModels();
-    dynModels.push_back(std::move(dm));
-    character->renderModelIndex = static_cast<int>(dynModels.size() - 1);
-#else
-    character->m_mesh.Deform(character->m_skeleton.GetBindPoseModelMatrices());
-    uint32_t modelId = renderer->CreateDynamicClothModel(dm.name, character->m_mesh.GetDeformedVertices(), character->m_mesh.GetIndices(), dm.material);
-    (void)modelId;
-    character->renderModelIndex = static_cast<int>(renderer->GetDynamicModels().size() - 1);
-#endif
-
-    // 5. Setup Bone Mapping for Holden features
+void CharacterAsset::SetupMotionMapping() {
     MotionBoneMapping mapping;
     auto FindBone = [&](const std::vector<std::string>& candidates, int defaultIdx) -> int {
         for (const auto& c : candidates) {
-            for (int i = 0; i < character->m_skeleton.GetNumJoints(); ++i) {
-                std::string jName = character->m_skeleton.GetJoint(i).name;
+            for (int i = 0; i < m_skeleton.GetNumJoints(); ++i) {
+                std::string jName = m_skeleton.GetJoint(i).name;
                 std::transform(jName.begin(), jName.end(), jName.begin(), ::tolower);
                 std::string candLower = c;
                 std::transform(candLower.begin(), candLower.end(), candLower.begin(), ::tolower);
@@ -388,15 +397,85 @@ std::shared_ptr<CharacterAsset> CharacterAsset::ImportFromFBX(const std::string&
 
     mapping.rootJoint = 0;
     mapping.hipsJoint = FindBone({"hips", "pelvis", "root"}, 0);
-    mapping.leftFootJoint = FindBone({"leftfoot", "foot_l", "l_foot", "foot.l"}, (std::min)(4, character->m_skeleton.GetNumJoints() - 1));
-    mapping.rightFootJoint = FindBone({"rightfoot", "foot_r", "r_foot", "foot.r"}, (std::min)(8, character->m_skeleton.GetNumJoints() - 1));
-    mapping.leftHandJoint = FindBone({"lefthand", "hand_l", "l_hand", "hand.l"}, (std::min)(18, character->m_skeleton.GetNumJoints() - 1));
-    mapping.rightHandJoint = FindBone({"righthand", "hand_r", "r_hand", "hand.r"}, (std::min)(22, character->m_skeleton.GetNumJoints() - 1));
+    mapping.leftFootJoint = FindBone({"leftfoot", "foot_l", "l_foot", "foot.l"}, (std::min)(4, m_skeleton.GetNumJoints() - 1));
+    mapping.rightFootJoint = FindBone({"rightfoot", "foot_r", "r_foot", "foot.r"}, (std::min)(8, m_skeleton.GetNumJoints() - 1));
+    mapping.leftHandJoint = FindBone({"lefthand", "hand_l", "l_hand", "hand.l"}, (std::min)(18, m_skeleton.GetNumJoints() - 1));
+    mapping.rightHandJoint = FindBone({"righthand", "hand_r", "r_hand", "hand.r"}, (std::min)(22, m_skeleton.GetNumJoints() - 1));
     mapping.chestJoint = FindBone({"chest", "spine1", "spine_01", "spine"}, mapping.hipsJoint);
     mapping.headJoint = FindBone({"head"}, mapping.chestJoint);
 
-    character->m_controller.boneMapping = mapping;
-    character->m_controller.Initialize(&character->m_skeleton, &character->m_mesh, &character->m_motionDatabase);
+    m_controller.boneMapping = mapping;
+    m_controller.Initialize(&m_skeleton, &m_mesh, &m_motionDatabase);
+}
+
+std::shared_ptr<CharacterAsset> CharacterAsset::ImportFromFBX(const std::string& fbxPath, Renderer* renderer) {
+    if (!renderer) return nullptr;
+
+    std::filesystem::path srcPath(fbxPath);
+    std::string charName = srcPath.stem().string();
+    if (charName.empty()) charName = "Character";
+
+    // 1. Copy FBX to Content/Characters/<name>/<name>.fbx
+    std::string destDir = EnginePlatform::PlatformUtils::ResolveContentPath("Characters/" + charName);
+    std::filesystem::create_directories(destDir);
+    std::string destFbx = destDir + "/" + srcPath.filename().string();
+    std::error_code ec;
+    std::filesystem::copy_file(fbxPath, destFbx, std::filesystem::copy_options::overwrite_existing, ec);
+
+    auto character = std::make_shared<CharacterAsset>();
+    character->m_name = charName;
+    character->m_sourceFbxPath = destFbx;
+
+    // 2. Extract Skeleton
+    std::string ozzSkelDir = EnginePlatform::PlatformUtils::ResolveContentPath("Ozz/Characters/" + charName);
+    std::filesystem::create_directories(ozzSkelDir);
+    std::string ozzSkelPath = ozzSkelDir + "/skeleton.ozz";
+
+    if (!OzzImporter::ConvertFBXToOzzSkeleton(destFbx, ozzSkelPath, character->m_skeleton)) {
+        return nullptr;
+    }
+
+    character->RunBoneRecognition();
+
+    // 3. Extract Skinned Mesh with ufbx
+    if (!character->LoadSkinnedMesh(destFbx, false)) return nullptr;
+    // Scenes keep project-relative paths so that a project can move between folders.
+    character->m_sourceFbxPath = ProjectRelativePath(destFbx);
+
+    // 4. Register dynamic render model with Renderer
+    XMFLOAT3 spawnPos = renderer->GetCamera() ? renderer->GetCamera()->GetPosition() : XMFLOAT3(0, 0, 0);
+    spawnPos.y = 0.0f;
+
+    Renderer::RenderDynamicModel dm;
+    dm.name = charName;
+    for (unsigned suffix = 2; std::any_of(renderer->GetDynamicModels().begin(), renderer->GetDynamicModels().end(),
+            [&](const auto& other) { return other.name == dm.name; }); ++suffix)
+        dm.name = charName + " " + std::to_string(suffix);
+    dm.filepath = character->m_sourceFbxPath;
+    dm.indexCount = (UINT)character->m_mesh.GetIndexCount();
+    dm.position = spawnPos;
+    dm.texture = renderer->GetDefaultTexture();
+    dm.material.preset = Renderer::MaterialPreset::Custom;
+    dm.material.albedo = XMFLOAT3(0.85f, 0.85f, 0.85f);
+    dm.material.roughness = 0.6f;
+    dm.material.metallic = 0.0f;
+
+#if defined(_WIN32)
+    if (!CreateSkinnedGeometry(renderer, character->m_mesh, character->m_skeleton, dm)) return nullptr;
+    character->deformableModelId = dm.modelId;
+    auto& dynModels = renderer->GetDynamicModels();
+    character->renderModelId = dm.modelId;
+    dynModels.push_back(std::move(dm));
+    character->renderModelIndex = static_cast<int>(dynModels.size() - 1);
+#else
+    character->m_mesh.Deform(character->m_skeleton.GetBindPoseModelMatrices());
+    uint32_t modelId = renderer->CreateDynamicClothModel(dm.name, character->m_mesh.GetDeformedVertices(), character->m_mesh.GetIndices(), dm.material);
+    character->renderModelId = modelId;
+    character->renderModelIndex = static_cast<int>(renderer->GetDynamicModels().size() - 1);
+#endif
+
+    // 5. Setup Bone Mapping for Holden features
+    character->SetupMotionMapping();
     character->m_controller.worldPosition = Vec3(spawnPos.x, spawnPos.y, spawnPos.z);
 
     return character;
@@ -529,9 +608,23 @@ float CharacterAsset::GetPreviewDuration() const {
     return 0.0f;
 }
 
-void CharacterAsset::Update(float dt, Vec3 inputDir, bool isSprinting, bool isCrouching, bool isPlayMode, ID3D12Resource* pVertexBuffer) {
+void CharacterAsset::Update(float dt, Vec3 inputDir, bool isSprinting, bool isCrouching, bool isPlayMode, ID3D12Resource* pVertexBuffer, Renderer* renderer) {
 #if defined(_WIN32)
-    if(ragdoll.Active()){m_mesh.Deform(ragdoll.Pose());if(pVertexBuffer)m_mesh.UploadToVertexBuffer(pVertexBuffer);return;}
+    const bool animated = (m_isPreviewPlaying && m_previewSlotIndex >= 0) || (motionMatchingEnabled && m_motionDatabase.GetNumFrames() > 0);
+    if (ragdoll.Active() || !animated) {
+        auto pose = ragdoll.Active() ? ragdoll.Pose() : m_skeleton.GetBindPoseModelMatrices();
+        const bool unchanged = m_uploadedModelId == renderModelId && pose.size() == m_uploadedPose.size() &&
+            std::memcmp(pose.data(), m_uploadedPose.data(), pose.size() * sizeof(Matrix4x4)) == 0;
+        if (unchanged) return; // Standing still or asleep
+        m_mesh.Deform(pose);
+        // Also rebuilds the ray tracing geometry, otherwise the shadow keeps the old pose.
+        if (pVertexBuffer && renderer && renderer->UpdateDynamicModelVertexBuffer(renderModelId, m_mesh.GetDeformedVertices())) {
+            m_uploadedPose = std::move(pose);
+            m_uploadedModelId = renderModelId;
+        }
+        return;
+    }
+    m_uploadedModelId = 0;
 #endif
     if (m_isPreviewPlaying && m_previewSlotIndex >= 0 && m_previewSlotIndex < static_cast<int>(m_slots.size())) {
         const auto& anim = m_slots[m_previewSlotIndex].ozzAnimation;

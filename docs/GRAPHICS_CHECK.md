@@ -29,7 +29,7 @@
 
 Отсутствовавшие SDK WebView2 1.0.4258.31 и DirectStorage 1.3.0 восстановлены из официальных NuGet-пакетов в ThirdParty. Для Deflate используется локальная копия miniz 1.15 с сохранённой лицензией в заголовке, без зависимости от расположения Assimp. Добавлен tools/Build/BuildPhysX.ps1; build.bat запускает его автоматически, если PhysX.lib ещё не собран.
 
-Steamworks временно отключён по умолчанию в build.bat и CMake. Команды: `build.bat release standalone` и `build.bat editor standalone`. В этом режиме нет определения ENGINE_PLATFORM_STEAM, линковки/delay-load Steam API, вызова инициализации или автозапуска Steam. Старые Steam DLL удаляются из output. Исходники интеграции сохранены для последующего включения; для этого понадобятся SDK и явное MYENGINE_ENABLE_STEAM=1 (либо одноимённая CMake option).
+Steamworks временно отключён по умолчанию в build.bat и CMake. Команды: `build.bat release standalone` и `build.bat editor standalone`. В этом режиме нет определения ENGINE_PLATFORM_STEAM, линковки/delay-load Steam API, вызова инициализации или автозапуска Steam. Старые Steam DLL удаляются из output. Исходники интеграции сохранены для последующего включения; для этого понадобятся SDK и явное IDONTKNOW_ENABLE_STEAM=1 (либо одноимённая CMake option).
 ## Финальная проверка
 
 Обе полные сборки через build.bat (release standalone / editor standalone) завершились успешно. Все 6 CTest-проверок прошли. Повторный --startup-check обеих готовых сборок завершился с кодом 0.

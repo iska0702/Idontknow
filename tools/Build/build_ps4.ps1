@@ -5,8 +5,8 @@
 param(
     [string]$ToolchainPath = $env:OO_PS4_TOOLCHAIN,
     [string]$Title = "Idontknow PS4",
-    [string]$TitleId = "MYENG0001",
-    [string]$ContentId = "IV0000-MYENG0001_00-MYENGINE00000001",
+    [string]$TitleId = "IDKN00001",
+    [string]$ContentId = "IV0000-IDKN00001_00-IDONTKNOW0000001",
     [string]$Version = "01.00",
     [switch]$Rebuild,
     [switch]$SkipContentPack
@@ -79,9 +79,7 @@ Write-Host "[Compiler] Zig Executable:  $ZigExe" -ForegroundColor Green
 # ------------------------------------------------------------------------------
 $PythonExe = $null
 $pythonCandidates = @(
-    "C:\Users\iskan\AppData\Local\Python\bin\python.exe",
-    (Join-Path $env:LOCALAPPDATA "Python\bin\python.exe"),
-    "D:\Programs\Adobe Substance 3D Painter\resources\pythonsdk\python.exe"
+    (Join-Path $env:LOCALAPPDATA "Python\bin\python.exe")
 )
 foreach ($pc in $pythonCandidates) {
     if (Test-Path $pc) {
@@ -473,8 +471,17 @@ Write-Host "Generated GP4 packaging file: $Gp4Path" -ForegroundColor Green
 # ------------------------------------------------------------------------------
 # 13. Sync to Local shadPS4 Directory (if exists)
 # ------------------------------------------------------------------------------
-$localShadDir = "D:\Programs\ShadPS4\Games\PS4Build"
-if (Test-Path "D:\Programs\ShadPS4\shadPS4.exe") {
+# Set SHADPS4_DIR to the emulator folder; otherwise usual folders on every drive are checked.
+$shadCandidates = @($env:SHADPS4_DIR)
+foreach ($drive in [System.IO.DriveInfo]::GetDrives()) {
+    if (-not $drive.IsReady) { continue }
+    foreach ($folder in @("Programs\ShadPS4", "Program Files\ShadPS4", "ShadPS4")) {
+        $shadCandidates += [System.IO.Path]::Combine($drive.Name, $folder)
+    }
+}
+$shadDir = $shadCandidates | Where-Object { $_ -and (Test-Path -LiteralPath ([System.IO.Path]::Combine($_, "shadPS4.exe"))) } | Select-Object -First 1
+if ($shadDir) {
+    $localShadDir = Join-Path $shadDir "Games\PS4Build"
     Write-Host "Syncing build artifacts to local shadPS4 ($localShadDir)..." -ForegroundColor Cyan
     if (-not (Test-Path $localShadDir)) {
         New-Item -ItemType Directory -Path $localShadDir -Force | Out-Null

@@ -72,7 +72,11 @@ struct VehicleDynamics {
     void Drive(const VehicleSettings& s,float speed,float dt){
         using namespace physx;
         auto wheelRead=VehicleRead(wheelStates);
-        PxVehicleDifferentialStateUpdate(axles,differentialParams,wheelRead,dt,differential,groups);
+        // Wheel speed ratios are noise at standstill; locking them makes wheels fight each other at launch.
+        float fastest=0;for(const auto& wheel:wheelStates)fastest=(std::max)(fastest,PxAbs(wheel.rotationSpeed)*s.radius);
+        auto activeDifferential=differentialParams;
+        if(fastest<2.f)activeDifferential.frontBias=activeDifferential.rearBias=activeDifferential.centerBias=0;
+        PxVehicleDifferentialStateUpdate(axles,activeDifferential,wheelRead,dt,differential,groups);
         throttleResponse.commandResponse=throttle;
         float launch=(std::clamp)((engine.rotationSpeed-engineParams.idleOmega-throttle*500*PxPi/30)/(1000*PxPi/30),0.f,1.f);
         float target=(throttle<.02f&&PxAbs(speed)<.5f)?0.f:(std::max)(launch,(std::min)(1.f,PxAbs(speed)/3));

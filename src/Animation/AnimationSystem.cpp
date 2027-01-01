@@ -9,7 +9,15 @@
 #include "imgui.h"
 #include <windows.h>
 #include <commdlg.h>
+#if defined(ENGINE_EDITOR)
+#include "Editor/ProjectLauncher.h"
+#endif
 #pragma comment(lib, "comdlg32.lib")
+#include "Core/Project.h"
+#include "Platform/PlatformUtils.h"
+#include "Scene/SceneGraph.h"
+#include <algorithm>
+#include <cctype>
 #include <filesystem>
 #include <iostream>
 
@@ -65,11 +73,105 @@ std::shared_ptr<CharacterAsset> AnimationSystem::ImportCharacter(const std::stri
     return character;
 }
 
+uint32_t AnimationSystem::SpawnRagdollSkeleton(Renderer* renderer, const DirectX::XMFLOAT3& position) {
+    if (!renderer) renderer = m_renderer;
+    if (!renderer) return 0;
+    namespace fs = std::filesystem;
+    const std::string asset = "Characters/RagdollSkeleton/RagdollSkeleton.fbx";
+    const auto path = EngineProject::Path(EnginePlatform::PlatformUtils::ResolveContentPath(asset));
+    std::error_code ec;
+    if (!fs::exists(path, ec)) {
+#if defined(ENGINE_EDITOR)
+        // Projects created before the skeleton was added take it from the project template.
+        const auto original = EngineProject::ProjectTemplateContent() / asset;
+        if (fs::is_regular_file(original, ec)) {
+            fs::create_directories(path.parent_path(), ec);
+            fs::copy_file(original, path, ec);
+        }
+#endif
+        if (!fs::exists(path, ec)) {
+            LOG("Ragdoll skeleton is missing: " << EngineProject::Utf8(path));
+            return 0;
+        }
+    }
+    auto character = CharacterAsset::ImportFromFBX(EngineProject::Utf8(path), renderer);
+    if (!character) return 0;
+    m_characters.push_back(character);
+    m_selectedCharIndex = static_cast<int>(m_characters.size() - 1);
+
+    auto& model = renderer->GetDynamicModels()[character->renderModelIndex];
+    model.position = position;
+    model.material.albedo = DirectX::XMFLOAT3(.86f, .80f, .67f);
+    model.material.roughness = .55f;
+    model.ragdollSettings = EnginePhysics::RagdollSettings::TestSkeleton();
+    character->GetMotionController().worldPosition = Vec3(position.x, position.y, position.z);
+    EnginePhysics::PhysicsSystem::Get().ApplyModelPhysics(renderer, model.modelId, true);
+    renderer->InvalidateRaytracingScene();
+    return model.modelId;
+}
+
 std::shared_ptr<CharacterAsset> AnimationSystem::GetSelectedCharacter() const {
     if (m_selectedCharIndex >= 0 && m_selectedCharIndex < static_cast<int>(m_characters.size())) {
         return m_characters[m_selectedCharIndex];
     }
     return nullptr;
+}
+
+// Loading a level, undo and deletions all change positions in the model list.
+// Identify the model by its id so a character never drives somebody else's mesh.
+void AnimationSystem::ResolveCharacterModels(Renderer* renderer) const {
+    if (!renderer) return;
+    const auto& models = renderer->GetDynamicModels();
+    for (const auto& character : m_characters) {
+        if (!character) continue;
+        character->renderModelIndex = -1;
+        for (size_t i = 0; i < models.size(); ++i) {
+            if (models[i].modelId == character->renderModelId) {
+                character->renderModelIndex = static_cast<int>(i);
+                break;
+            }
+        }
+    }
+    // A restored scene gives its models new ids: find the same source file again.
+    for (const auto& character : m_characters) {
+        if (!character || character->renderModelIndex >= 0 || character->GetSourceFbxPath().empty()) continue;
+        for (size_t i = 0; i < models.size(); ++i) {
+            if (models[i].filepath != character->GetSourceFbxPath()) continue;
+            const bool used = std::any_of(m_characters.begin(), m_characters.end(), [&](const auto& other) {
+                return other && other->renderModelIndex == static_cast<int>(i);
+            });
+            if (used) continue;
+            character->renderModelIndex = static_cast<int>(i);
+            character->renderModelId = models[i].modelId;
+            break;
+        }
+    }
+}
+
+// Scenes store a character as an ordinary model. Turn it back into a character after
+// loading, and replace the static buffers the scene loader made with deformable ones.
+void AnimationSystem::AttachSceneCharacters(Renderer* renderer) {
+    for (size_t i = 0; i < renderer->GetDynamicModels().size(); ++i) {
+        const auto& model = renderer->GetDynamicModels()[i];
+        const uint32_t id = model.modelId;
+        std::string path = model.filepath;
+        std::transform(path.begin(), path.end(), path.begin(), [](unsigned char c) { return c == '\\' ? '/' : (char)std::tolower(c); });
+        if (!path.ends_with(".fbx") || path.find("characters/") == std::string::npos) continue;
+        if (std::find(m_plainModels.begin(), m_plainModels.end(), id) != m_plainModels.end()) continue;
+
+        const auto owner = std::find_if(m_characters.begin(), m_characters.end(), [&](const auto& character) {
+            return character && character->renderModelId == id;
+        });
+        if (owner != m_characters.end()) {
+            if ((*owner)->deformableModelId != id && !(*owner)->InstallGeometry(renderer, id)) m_plainModels.push_back(id);
+            continue;
+        }
+        if (auto character = CharacterAsset::AttachToModel(id, renderer)) {
+            m_characters.push_back(character);
+            if (m_selectedCharIndex < 0) m_selectedCharIndex = static_cast<int>(m_characters.size() - 1);
+            LOG("Character restored from scene: " << character->GetName());
+        } else m_plainModels.push_back(id);
+    }
 }
 
 void AnimationSystem::Update(float dt, Window* window, Camera* camera) {
@@ -150,6 +252,9 @@ void AnimationSystem::Update(float dt, Window* window, Camera* camera) {
     bool isSprinting = (s_animSprintToggled || window->IsKeyDown(VK_SHIFT) || (dualSense.IsConnected() && dualSense.IsButtonDown(EngineInput::DualSenseButton::L3))) && !isCrouching;
 
     auto& dynModels = m_renderer->GetDynamicModels();
+    ResolveCharacterModels(m_renderer);
+    AttachSceneCharacters(m_renderer);
+    ResolveCharacterModels(m_renderer);
 
     for (auto& character : m_characters) {
         if (!character) continue;
@@ -177,12 +282,13 @@ void AnimationSystem::Update(float dt, Window* window, Camera* camera) {
             }
         }
 
-        character->Update(dt, inputDir, isSprinting, isCrouching, isPlayMode, pVB);
+        character->Update(dt, inputDir, isSprinting, isCrouching, isPlayMode, pVB, m_renderer);
     }
 }
 
 std::shared_ptr<CharacterAsset> AnimationSystem::FindCharacterForModel(Renderer* renderer,uint32_t modelId) const {
     if(!renderer)return nullptr;
+    ResolveCharacterModels(renderer);
     const auto& models=renderer->GetDynamicModels();
     for(auto& character:m_characters)if(character&&character->renderModelIndex>=0&&character->renderModelIndex<(int)models.size()&&models[character->renderModelIndex].modelId==modelId)return character;
     return nullptr;
@@ -216,9 +322,43 @@ bool AnimationSystem::DrawRagdollInspector(Renderer* renderer,uint32_t modelId){
     auto effective=Ragdoll::EffectiveSettings(settings);auto& values=settings.useProjectDefaults?effective:settings;
     ImGui::BeginDisabled(settings.useProjectDefaults);
     changed|=ImGui::DragFloat("Ragdoll mass (kg)",&values.mass,.5f,1,1000,"%.1f",ImGuiSliderFlags_AlwaysClamp);
+    ImGui::SameLine();ImGui::TextDisabled("= %.0f N",values.mass*9.81f);
     changed|=ImGui::DragFloat("Bone radius (m)",&values.radius,.005f,.01f,.5f,"%.3f",ImGuiSliderFlags_AlwaysClamp);
     changed|=ImGui::DragFloat("Ragdoll angular damping",&values.angularDamping,.02f,0,20,"%.2f",ImGuiSliderFlags_AlwaysClamp);
     changed|=ImGui::SliderFloat("Joint swing / twist limit",&values.jointLimit,5,120,"%.0f deg");
+    ImGui::EndDisabled();
+    if(ImGui::TreeNodeEx("Weight of body parts",settings.massByPart?ImGuiTreeNodeFlags_DefaultOpen:0)){
+        changed|=ImGui::Checkbox("Different weight for each part",&settings.massByPart);
+        ImGui::BeginDisabled(!settings.massByPart);
+        const float total=settings.headShare+settings.torsoShare+settings.armsShare+settings.legsShare;
+        auto part=[&](const char* label,float& share){
+            // Entered in kilograms of the total mass and stored as a share of it.
+            float kilograms=values.mass*share/total;
+            if(ImGui::DragFloat(label,&kilograms,.1f,values.mass*.01f,values.mass*.95f,"%.1f kg",ImGuiSliderFlags_AlwaysClamp)){
+                // Keep the other parts in proportion so that the total mass does not move.
+                const float rest=total-share,scale=rest>0?(100.f-kilograms/values.mass*100.f)/rest:1.f;
+                for(float* other:{&settings.headShare,&settings.torsoShare,&settings.armsShare,&settings.legsShare})if(other!=&share)*other*=scale;
+                share=kilograms/values.mass*100.f;changed=true;
+            }
+        };
+        part("Head and neck",settings.headShare);part("Torso and pelvis",settings.torsoShare);part("Both arms",settings.armsShare);part("Both legs",settings.legsShare);
+        ImGui::EndDisabled();
+        ImGui::TextDisabled("The other parts adjust to keep the total mass.");
+        ImGui::TreePop();
+    }
+    changed|=ImGui::SliderFloat("Friction##Ragdoll",&settings.friction,0,2,"%.2f",ImGuiSliderFlags_AlwaysClamp);
+    changed|=ImGui::SliderFloat("Bounciness##Ragdoll",&settings.restitution,0,1,"%.2f",ImGuiSliderFlags_AlwaysClamp);
+    ImGui::BeginDisabled(active);
+    changed|=ImGui::Checkbox("Colliders along bones (off: a sphere per joint)",&settings.boneCapsules);
+    if(character->GetHeight()>0){
+        float height=character->GetHeight()*model.scale.y;
+        if(ImGui::DragFloat("Body height (m)",&height,.01f,.2f,10.f,"%.2f",ImGuiSliderFlags_AlwaysClamp)){
+            const float scale=height/character->GetHeight();model.scale={scale,scale,scale};
+            EngineScene::SceneGraph::Get().SyncNodeFromModel(renderer,modelId);
+            EnginePhysics::PhysicsSystem::Get().ApplyModelPhysics(renderer,modelId,true);
+            renderer->InvalidateRaytracingScene(false);changed=true;
+        }
+    }
     ImGui::EndDisabled();
     changed|=ImGui::DragFloat("Ragdoll linear damping",&settings.linearDamping,.02f,0,20,"%.2f",ImGuiSliderFlags_AlwaysClamp);
     changed|=ImGui::Checkbox("Ragdoll gravity",&settings.gravity);
@@ -233,6 +373,8 @@ bool AnimationSystem::DrawRagdollInspector(Renderer* renderer,uint32_t modelId){
     }
     if(changed){settings.Sanitize();if(character->ragdoll.Active())character->ragdoll.ApplySettings(settings);}
     if(character->ragdoll.Active()){
+        ImGui::Text("Simulated: %d bodies, %.1f kg, speed %.1f m/s",character->ragdoll.BodyCount(),character->ragdoll.TotalMass(),character->ragdoll.Speed());
+        if(ImGui::Button("Restart from standing pose")){SetRagdollEnabled(renderer,modelId,false);SetRagdollEnabled(renderer,modelId,true);}
         static DirectX::XMFLOAT3 impulse={0,25,0};ImGui::DragFloat3("Ragdoll impulse (N s)",&impulse.x,1);
         if(ImGui::Button("Apply ragdoll impulse"))character->ragdoll.Impulse(impulse);
         ImGui::SameLine();if(ImGui::Button("Step physics"))EnginePhysics::PhysicsSystem::Get().SingleStep();
@@ -263,6 +405,7 @@ void AnimationSystem::DrawUI(Renderer* renderer, Camera* camera) {
 
     // Draw AI Bone Mapping & Training Window
     BoneMappingWindow::Get().Draw(renderer);
+    ResolveCharacterModels(renderer);
 
     auto character = GetSelectedCharacter();
 

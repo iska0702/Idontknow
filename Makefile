@@ -1,4 +1,4 @@
-# Makefile for MyEngine Dedicated Server (Linux x86_64 / ARM64)
+# Makefile for Idontknow Dedicated Server (Linux x86_64 / ARM64)
 # Fully headless, zero GPU / DirectX dependencies.
 
 CXX ?= g++
@@ -22,7 +22,7 @@ SRC = \
 
 OBJ_DIR = bin/linux_obj
 OBJS = $(patsubst %.cpp, $(OBJ_DIR)/%.o, $(SRC))
-TARGET = bin/MyEngineServer
+TARGET = bin/IdontknowServer
 
 all: server
 

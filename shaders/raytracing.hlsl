@@ -70,6 +70,8 @@ struct RaytracingConstants {
     row_major float4x4 giPreviousViewProjection;
     float4 giPreviousCamera;
     float4 celestial;
+    float4 keyLightDir;   // sun by day, moon at night
+    float4 keyLightColor; // a: moonlight
 };
 
 struct Vertex {
@@ -132,7 +134,7 @@ float3 SampleCosineHemisphere(float3 N, inout uint seed) {
 #include "celestial_common.hlsl"
 
 float3 GetSkyColor(float3 dir){
-    return EnvironmentSky(dir,Constants.lightDir.xyz,Constants.lightColor.rgb,true)
+    return EnvironmentSky(dir,Constants.lightDir.xyz,Constants.lightColor.rgb,0,true)
         + MoonRadiance(dir,Constants.lightDir.xyz,Constants.celestial.x);
 }
 
@@ -158,16 +160,17 @@ float3 EvaluateLocalLights(float3 position, float3 normal, float3 view, float3 a
         if(distance>=range || distance<.001f)continue;
         float3 direction=vector/distance;float nl=saturate(dot(normal,direction));
         if(nl<=0)continue;
+        float3 response=diffuseOnly
+            ? albedo*(1-metallic)*(1-MaterialF0(albedo,metallic,reflectance))*(nl/PI)
+            : EvaluateDirectBRDF(normal,view,direction,albedo,roughness,metallic,reflectance);
+        if(!any(response*color>0))continue;
         if(Constants.shadowsEnabled) {
             RayDesc ray;ray.Origin=position+normal*.01f;ray.Direction=direction;ray.TMin=.001f;ray.TMax=max(distance-.02f,.002f);
             ShadowPayload shadow;shadow.hit=true;
-            TraceRay(Scene,RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH|RAY_FLAG_SKIP_CLOSEST_HIT_SHADER|RAY_FLAG_FORCE_OPAQUE,0xFF,0,0,1,ray,shadow);
+            TraceRay(Scene,RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH|RAY_FLAG_SKIP_CLOSEST_HIT_SHADER|RAY_FLAG_FORCE_OPAQUE,0x02,0,0,1,ray,shadow);
             if(shadow.hit)continue;
         }
         float ratio=distance/range;float fade=saturate(1-pow(ratio,4));float attenuation=fade*fade/(distance*distance+1);
-        float3 response = diffuseOnly
-            ? albedo * (1 - metallic) * (1 - MaterialF0(albedo, metallic, reflectance)) * (nl / PI)
-            : EvaluateDirectBRDF(normal,view,direction,albedo,roughness,metallic,reflectance);
         result += response * color * (intensity * attenuation * cone);
     }
     return result;
@@ -219,12 +222,12 @@ void RayGen()
             hitPayload.recursionDepth = bounce;
             hitPayload.isHit = false;
 
-            TraceRay(Scene, RAY_FLAG_FORCE_OPAQUE, 0xFF, 0, 0, 0, curRay, hitPayload);
+            TraceRay(Scene, RAY_FLAG_FORCE_OPAQUE, 0x01, 0, 0, 0, curRay, hitPayload);
 
             if (!hitPayload.isHit)
             {
                 float3 sky = bounce == 0 ? GetSkyColor(curRay.Direction)
-                    : EnvironmentSky(curRay.Direction,Constants.lightDir.xyz,Constants.lightColor.rgb,false);
+                    : EnvironmentSky(curRay.Direction,Constants.lightDir.xyz,Constants.lightColor.rgb,Constants.keyLightColor.a,false);
                 radiance += throughput * sky;
                 break;
             }
@@ -232,7 +235,7 @@ void RayGen()
             if(bounce==1&&firstBounceSpecular)firstSpecularDistance=length(hitPayload.hitPos-curRay.Origin);
 
             // Direct light from sun with shadow ray
-            float3 sunDir = normalize(-Constants.lightDir.xyz);
+            float3 sunDir = normalize(-Constants.keyLightDir.xyz);
             RayDesc sunRay;
             sunRay.Origin = hitPayload.hitPos + hitPayload.hitNormal * 0.02f;
             sunRay.Direction = sunDir;
@@ -240,16 +243,17 @@ void RayGen()
             sunRay.TMax = 1000.0f;
             ShadowPayload sPayload;
             sPayload.hit = false;
-            if (Constants.shadowsEnabled != 0) {
+            const float NdotL = max(dot(hitPayload.hitNormal, sunDir), 0.0f);
+            const bool sunContributes=NdotL>0 && any(Constants.keyLightColor.rgb>0);
+            if (Constants.shadowsEnabled != 0 && sunContributes) {
                 sPayload.hit = true;
-                TraceRay(Scene, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER | RAY_FLAG_FORCE_OPAQUE, 0xFF, 0, 0, 1, sunRay, sPayload);
+                TraceRay(Scene, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER | RAY_FLAG_FORCE_OPAQUE, 0x02, 0, 0, 1, sunRay, sPayload);
             }
 
-            float NdotL = max(dot(hitPayload.hitNormal, sunDir), 0.0f);
-            if (!sPayload.hit)
+            if (sunContributes && !sPayload.hit)
             {
-                float cloudShadow = GetCloudShadow(hitPayload.hitPos, Constants.lightDir.xyz, Constants.cloudTime, Constants.cloudDensity);
-                radiance += throughput * EvaluateDirectBRDF(hitPayload.hitNormal,-curRay.Direction,sunDir,hitPayload.hitAlbedo,hitPayload.hitRoughness,hitPayload.hitMetallic,hitPayload.hitReflectance)*Constants.lightColor.rgb*cloudShadow;
+                float cloudShadow = GetCloudShadow(hitPayload.hitPos, Constants.keyLightDir.xyz, Constants.cloudTime, Constants.cloudDensity);
+                radiance += throughput * EvaluateDirectBRDF(hitPayload.hitNormal,-curRay.Direction,sunDir,hitPayload.hitAlbedo,hitPayload.hitRoughness,hitPayload.hitMetallic,hitPayload.hitReflectance)*Constants.keyLightColor.rgb*cloudShadow;
             }
 
             radiance += throughput * EvaluateLocalLights(hitPayload.hitPos,hitPayload.hitNormal,-curRay.Direction,
@@ -301,12 +305,12 @@ void RayGen()
     }
 
     // HYBRID DXR RAYTRACING MODE
-    RayPayload payload;
+    RayPayload payload=(RayPayload)0;
     payload.color = float4(0, 0, 0, 0);
     payload.recursionDepth = 0;
     payload.isHit = false;
 
-    TraceRay(Scene, RAY_FLAG_FORCE_OPAQUE, 0xFF, 0, 0, 0, ray, payload);
+    TraceRay(Scene, RAY_FLAG_FORCE_OPAQUE, 0x01, 0, 0, 0, ray, payload);
     if (!payload.isHit) {
         payload.color = float4(0, 0, 0, 0);
     } else {
@@ -329,6 +333,22 @@ void ShadowMiss(inout ShadowPayload payload)
     payload.hit = false;
 }
 
+#if defined(IDK_MEGA_SHADING)
+// CLAS primitive indices are local to a cluster. Resolve the stable ID
+// through the resident directory before reading the triangle's attributes.
+bool TryClusterTriangle(MaterialData md, uint clusterId, uint primitive, out uint3 indices)
+{
+    indices=0;
+    uint slot=NonUniformResourceIndex((uint)md.pad.y-1);
+    uint clusterCount=DynamicIndices[slot].Load(md.startIndexLocation*4);
+    if(clusterId>=clusterCount) return false;
+    uint2 entry=DynamicIndices[slot].Load2((md.startIndexLocation+1+2*clusterId)*4);
+    if(entry.x==0 || primitive>=entry.y) return false;
+    indices=DynamicIndices[slot].Load3((entry.x+primitive*3)*4);
+    return true;
+}
+#endif
+
 [shader("closesthit")]
 void ClosestHit(inout RayPayload payload, in BuiltInTriangleIntersectionAttributes attr)
 {
@@ -336,9 +356,52 @@ void ClosestHit(inout RayPayload payload, in BuiltInTriangleIntersectionAttribut
     uint primitiveIndex = PrimitiveIndex();
     uint instId = InstanceID();
     MaterialData md = m_materials[instId];
+
     
+    float2 hitBarycentrics=attr.barycentrics;
+    uint3 clusterIndices=0;
+    bool useClusterIndices=false;
+#if defined(IDK_MEGA_SHADING)
+    uint clusterMappingSource=0;
+    if(md.indexFormat==2) {
+        useClusterIndices=TryClusterTriangle(md,NvRtGetClusterID(),primitiveIndex,clusterIndices);
+        if(useClusterIndices) clusterMappingSource=1;
+        if(!useClusterIndices) {
+            useClusterIndices=TryClusterTriangle(md,GeometryIndex(),primitiveIndex,clusterIndices);
+            if(useClusterIndices) clusterMappingSource=2;
+        }
+        if(!useClusterIndices) {
+            // An ordinary BLAS can coexist when another rendering consumer
+            // requires it. Recover attributes if that structure is present.
+            RayDesc probeRay;
+            probeRay.Origin=WorldRayOrigin();
+            probeRay.Direction=WorldRayDirection();
+            float tolerance=max(.001f,abs(RayTCurrent())*.00001f);
+            probeRay.TMin=max(0.f,RayTCurrent()-tolerance);
+            probeRay.TMax=RayTCurrent()+tolerance;
+            RayQuery<RAY_FLAG_FORCE_NON_OPAQUE|RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> probe;
+            probe.TraceRayInline(Scene,RAY_FLAG_NONE,0x04,probeRay);
+            while(probe.Proceed()) {
+                if(probe.CandidateType()==CANDIDATE_NON_OPAQUE_TRIANGLE && probe.CandidateInstanceID()==instId)
+                    probe.CommitNonOpaqueTriangleHit();
+            }
+            if(probe.CommittedStatus()!=COMMITTED_TRIANGLE_HIT || probe.CommittedInstanceID()!=instId) {
+                payload.isHit=false;
+                payload.color=0;
+                return;
+            }
+            primitiveIndex=probe.CommittedPrimitiveIndex();
+            hitBarycentrics=probe.CommittedTriangleBarycentrics();
+            clusterMappingSource=3;
+        }
+    }
+#endif
+
     uint i0 = 0, i1 = 0, i2 = 0;
-    if (md.indexFormat == 0) // 16-bit
+    if(useClusterIndices) {
+        i0=clusterIndices.x;i1=clusterIndices.y;i2=clusterIndices.z;
+    }
+    else if (md.indexFormat == 0) // 16-bit
     {
         uint byteOffset = md.startIndexLocation * 2 + primitiveIndex * 6;
         uint dwordOffset = byteOffset & ~3;
@@ -362,7 +425,7 @@ void ClosestHit(inout RayPayload payload, in BuiltInTriangleIntersectionAttribut
     }
     else // 32-bit
     {
-        uint indexStart = md.startIndexLocation + primitiveIndex * 3;
+        uint indexStart = (md.indexFormat==2 ? 0 : md.startIndexLocation) + primitiveIndex * 3;
         if (md.pad.y > 0.5f) {
             uint dynamicIndex=NonUniformResourceIndex((uint)md.pad.y-1);
             i0 = DynamicIndices[dynamicIndex].Load(indexStart * 4 + 0);
@@ -391,7 +454,7 @@ void ClosestHit(inout RayPayload payload, in BuiltInTriangleIntersectionAttribut
         v2=Vertices[v2Idx];
     }
 
-    float3 barycentrics = float3(1.f - attr.barycentrics.x - attr.barycentrics.y, attr.barycentrics.x, attr.barycentrics.y);
+    float3 barycentrics = float3(1.f-hitBarycentrics.x-hitBarycentrics.y,hitBarycentrics);
     float3 normal = v0.normal * barycentrics.x + v1.normal * barycentrics.y + v2.normal * barycentrics.z;
     float3 hitPos = v0.position * barycentrics.x + v1.position * barycentrics.y + v2.position * barycentrics.z;
     normal = normalize(mul(normal, (float3x3)WorldToObject3x4()));
@@ -520,7 +583,7 @@ void ClosestHit(inout RayPayload payload, in BuiltInTriangleIntersectionAttribut
         roughness = lerp(roughness, 0.06f, puddleMask * 0.85f);
     }
 
-    float3 lightDir = normalize(-Constants.lightDir.xyz);
+    float3 lightDir = normalize(-Constants.keyLightDir.xyz);
 
     if(dot(normal,WorldRayDirection())>0)normal=-normal;
     float3 emission=albedo*md.emission;
@@ -533,7 +596,9 @@ void ClosestHit(inout RayPayload payload, in BuiltInTriangleIntersectionAttribut
 
     // Physical Area Light Sun Soft Shadows (DXR Raytracing with Contact Hardening)
     float shadowFactor = 1.0f;
-    if (Constants.shadowsEnabled != 0) {
+    const float diff = max(dot(normal, lightDir), 0.0f);
+    const bool sunContributes=diff>0 && any(Constants.keyLightColor.rgb>0);
+    if (Constants.shadowsEnabled != 0 && sunContributes) {
         // Orthonormal tangent basis around sun lightDir
         float3 up = (abs(lightDir.y) < 0.99f) ? float3(0.0f, 1.0f, 0.0f) : float3(1.0f, 0.0f, 0.0f);
         float3 lightTangent = normalize(cross(up, lightDir));
@@ -543,7 +608,7 @@ void ClosestHit(inout RayPayload payload, in BuiltInTriangleIntersectionAttribut
         uint2 pixelCoord = uint2(DispatchRaysIndex().xy);
         float seed = frac(sin(dot(float2(pixelCoord), float2(12.9898f, 78.233f))) * 43758.5453f);
         
-        float sunAngularRadius = 0.00465f;
+        float sunAngularRadius = Constants.keyLightColor.a > 0 ? 0.010f : 0.00465f; // softer moon shadows
         float hitSum = 0.0f;
         int shadowSamples = (payload.recursionDepth == 0) ? 4 : 1;
         
@@ -564,91 +629,108 @@ void ClosestHit(inout RayPayload payload, in BuiltInTriangleIntersectionAttribut
             ShadowPayload shadowPayload;
             shadowPayload.hit = true;
 
-            TraceRay(Scene, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER | RAY_FLAG_FORCE_OPAQUE, 0xFF, 0, 0, 1, shadowRay, shadowPayload);
+            TraceRay(Scene, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER | RAY_FLAG_FORCE_OPAQUE, 0x02, 0, 0, 1, shadowRay, shadowPayload);
             hitSum += shadowPayload.hit ? 0.0f : 1.0f;
         }
         shadowFactor = hitSum / float(shadowSamples);
     }
 
-    // Diffuse & Specular (Blinn-Phong / PBR approximation with Cloud Shadows)
-    float cloudShadow = GetCloudShadow(worldPos, Constants.lightDir.xyz, Constants.cloudTime, Constants.cloudDensity);
-    float totalShadow = shadowFactor * cloudShadow;
-
-    float diff = max(dot(normal, lightDir), 0.0f);
-    float3 diffuse = diff * Constants.lightColor.rgb * totalShadow;
-    
-    float3 viewDir = normalize(-WorldRayDirection());
-    float3 halfDir = normalize(lightDir + viewDir);
-    float specAngle = max(dot(normal, halfDir), 0.0f);
-    float specPower = lerp(8.0f, 256.0f, 1.0f - roughness);
-    float spec = pow(specAngle, specPower) * (1.0f - roughness);
-    float3 specular = spec * Constants.lightColor.rgb * totalShadow * md.reflectance;
-
-    float ambientCloudMod = lerp(0.70f, 1.0f, cloudShadow);
+    float3 viewDir=normalize(-WorldRayDirection());
     float3 f0=MaterialF0(albedo,metallic,md.reflectance);
     float3 diffuseAlbedo=albedo*(1-metallic)*(1-f0);
-    float3 ambient=DiffuseEnvironment(normal,diffuseAlbedo,Constants.lightDir.xyz,Constants.lightColor.rgb)*ao*ambientCloudMod;
-    // Each diffuse segment returns only direct radiance and the next surface.
-    // The outer loop continues the path without nesting more TraceRay calls.
+    const bool primaryGI=payload.recursionDepth==0 && Constants.pad1>0;
+    const bool diffuseSegment=payload.recursionDepth==DiffuseSegmentDepth;
+    float cloudShadow=1;
+    if(sunContributes || (!primaryGI && !diffuseSegment))
+        cloudShadow=GetCloudShadow(worldPos,Constants.keyLightDir.xyz,Constants.cloudTime,Constants.cloudDensity);
+    float totalShadow=shadowFactor*cloudShadow;
+    // Diffuse segments return direct light and the next surface only.
     if (payload.recursionDepth == DiffuseSegmentDepth) {
-        float3 radiance = diffuseAlbedo * (diff / PI) * Constants.lightColor.rgb * totalShadow + emission;
+        float3 radiance = diffuseAlbedo * (diff / PI) * Constants.keyLightColor.rgb * totalShadow + emission;
         radiance += EvaluateLocalLights(worldPos, normal, viewDir, albedo, roughness, metallic, md.reflectance, true);
         payload.color = float4(all(isfinite(radiance)) ? clamp(radiance, 0.f, 16.f) : 0.f, 1.f);
         payload.hitNormal = geometricNormal;
         return;
     }
-    if(payload.recursionDepth==0&&Constants.pad1>0){
-        uint seed=Hash(DispatchRaysIndex().x+DispatchRaysIndex().y*DispatchRaysDimensions().x);
-        // Vary samples only when temporal history is available to accumulate them.
-        if (Constants.pad2 > .5f) seed ^= Hash(uint(Constants.frameIndex));
-        float3 incident=0;
-        // Stratified cosine samples cover the hemisphere without random clumps.
-        // Keep the pattern stable in world lighting when temporal AA/RR is disabled.
-        const uint giSamples = clamp(Constants.giSamples, 1u, 8u);
-        const uint giBounces = clamp(Constants.giBounces, 1u, 3u);
-        float rotation=RandomFloat(seed);
-        float3 up=abs(normal.z)<.999f?float3(0,0,1):float3(1,0,0);
-        float3 tangent=normalize(cross(up,normal));float3 bitangent=cross(normal,tangent);
-        [loop]for(uint sample=0;sample<giSamples;++sample){
-            float radial=(float(sample)+.5f)/float(giSamples);
-            float angle=2*PI*frac(rotation+float(sample)*.61803398875f);
-            float3 direction=normalize(tangent*(sqrt(radial)*cos(angle))+bitangent*(sqrt(radial)*sin(angle))+normal*sqrt(1-radial));
-            if (dot(direction, geometricNormal) <= 0) continue;
-            RayDesc giRay;giRay.Origin=worldPos+geometricNormal*.01f;giRay.Direction=direction;giRay.TMin=.002f;giRay.TMax=2000;
-            float3 throughput = 1.f;
-            float3 sampleRadiance = 0.f;
-            [loop] for (uint bounce = 0; bounce < giBounces; ++bounce) {
-                RayPayload gi = (RayPayload)0;
-                gi.recursionDepth = DiffuseSegmentDepth;
-                TraceRay(Scene, RAY_FLAG_FORCE_OPAQUE, 0xFF, 0, 0, 0, giRay, gi);
-                if (!gi.isHit) {
-                    sampleRadiance += throughput * EnvironmentSky(giRay.Direction, Constants.lightDir.xyz, Constants.lightColor.rgb, false);
-                    break;
-                }
-                sampleRadiance += throughput * gi.color.rgb;
-                if (bounce + 1 == giBounces) break;
-                float3 giF0 = MaterialF0(gi.hitAlbedo, gi.hitMetallic, gi.hitReflectance);
-                throughput *= saturate(gi.hitAlbedo * (1 - gi.hitMetallic) * (1 - giF0));
-                if (max(throughput.r, max(throughput.g, throughput.b)) < .015f) break;
-                giRay.Origin = gi.hitPos + gi.hitNormal * .01f;
-                giRay.Direction = SampleCosineHemisphere(gi.hitNormal, seed);
-            }
-            incident += min(sampleRadiance, 12.f);
-        }
-        ambient=diffuseAlbedo*(incident/float(giSamples))*ao*Constants.pad1;
-        if(Constants.pad2>.5f){
+    float3 ambient=0;
+    if(primaryGI){
+        const uint2 pixel=DispatchRaysIndex().xy;
+        const uint2 dimensions=DispatchRaysDimensions().xy;
+        const uint configuredSamples=clamp(Constants.giSamples,1u,8u);
+        float4 history=0;
+        bool historyValid=false;
+        bool stablePixel=false;
+        if(Constants.pad2>.5f) {
             float4 previousClip=mul(float4(worldPos,1),Constants.giPreviousViewProjection);
             float2 previousUV=previousClip.xy/max(previousClip.w,.0001f)*float2(.5f,-.5f)+.5f;
-            if(previousClip.w>0 && all(previousUV>=0) && all(previousUV<1)){
-                int2 previousPixel=int2(previousUV*float2(DispatchRaysDimensions().xy));
-                float4 history=GIHistory.Load(int3(previousPixel,0));
+            if(previousClip.w>0 && all(previousUV>=0) && all(previousUV<1)) {
+                float2 previousCoordinates=previousUV*float2(dimensions);
+                history=GIHistory.Load(int3(int2(previousCoordinates),0));
                 float expectedDistance=length(worldPos-Constants.giPreviousCamera.xyz);
-                if(history.a>0 && abs(history.a-expectedDistance)<max(.025f,expectedDistance*.003f) && all(isfinite(history)))
-                    ambient=lerp(ambient,history.rgb,.88f);
+                historyValid=history.a>0 && abs(history.a-expectedDistance)<max(.025f,expectedDistance*.003f) && all(isfinite(history));
+                stablePixel=historyValid && length(previousCoordinates-(float2(pixel)+.5f))<1.5f;
             }
         }
-        DiffuseGI[DispatchRaysIndex().xy]=float4(min(ambient,16.f),RayTCurrent());
-        ambient=0;
+        // Stagger full-quality refreshes across stationary pixels, retaining
+        // the configured budget for moving and newly visible surfaces.
+        uint tileHash=Hash((pixel.x>>3)+(pixel.y>>3)*((dimensions.x+7)>>3));
+        bool refresh=((uint(Constants.frameIndex)+tileHash)&7u)==0;
+        uint giSamples=stablePixel && !refresh ? max(1u,(configuredSamples+3u)/4u) : configuredSamples;
+        if(!any(diffuseAlbedo*ao>0)) {
+            DiffuseGI[pixel]=float4(0,0,0,RayTCurrent());
+        } else if(stablePixel && !refresh &&
+            (((pixel.x>>3)^(pixel.y>>3)^uint(Constants.frameIndex))&1u)!=0) {
+            // Reprojected stationary tiles alternate their update frames.
+            DiffuseGI[pixel]=float4(history.rgb,RayTCurrent());
+        } else {
+            uint seed=Hash(DispatchRaysIndex().x+DispatchRaysIndex().y*DispatchRaysDimensions().x);
+            // Vary samples only when temporal history is available to accumulate them.
+            if (historyValid) seed ^= Hash(uint(Constants.frameIndex));
+            float3 incident=0;
+            // Stratified cosine samples cover the hemisphere without random clumps.
+            // Keep the pattern stable in world lighting when temporal AA/RR is disabled.
+            const uint giBounces = clamp(Constants.giBounces, 1u, 3u);
+            float rotation=RandomFloat(seed);
+            float3 up=abs(normal.z)<.999f?float3(0,0,1):float3(1,0,0);
+            float3 tangent=normalize(cross(up,normal));float3 bitangent=cross(normal,tangent);
+            [loop]for(uint sample=0;sample<giSamples;++sample){
+                float radial=(float(sample)+(historyValid?RandomFloat(seed):.5f))/float(giSamples);
+                float angle=2*PI*frac(rotation+float(sample)*.61803398875f);
+                float3 direction=normalize(tangent*(sqrt(radial)*cos(angle))+bitangent*(sqrt(radial)*sin(angle))+normal*sqrt(1-radial));
+                if (dot(direction, geometricNormal) <= 0) continue;
+                RayDesc giRay;giRay.Origin=worldPos+geometricNormal*.01f;giRay.Direction=direction;giRay.TMin=.002f;giRay.TMax=2000;
+                float3 throughput = 1.f;
+                float3 sampleRadiance = 0.f;
+                [loop] for (uint bounce = 0; bounce < giBounces; ++bounce) {
+                    RayPayload gi = (RayPayload)0;
+                    gi.recursionDepth = DiffuseSegmentDepth;
+                    TraceRay(Scene, RAY_FLAG_FORCE_OPAQUE, 0x01, 0, 0, 0, giRay, gi);
+                    if (!gi.isHit) {
+                        sampleRadiance += throughput * EnvironmentSky(giRay.Direction, Constants.lightDir.xyz, Constants.lightColor.rgb, Constants.keyLightColor.a, false);
+                        break;
+                    }
+                    sampleRadiance += throughput * gi.color.rgb;
+                    if (bounce + 1 == giBounces) break;
+                    float3 giF0 = MaterialF0(gi.hitAlbedo, gi.hitMetallic, gi.hitReflectance);
+                    throughput *= saturate(gi.hitAlbedo * (1 - gi.hitMetallic) * (1 - giF0));
+                    if (max(throughput.r, max(throughput.g, throughput.b)) < .015f) break;
+                    giRay.Origin = gi.hitPos + gi.hitNormal * .01f;
+                    giRay.Direction = SampleCosineHemisphere(gi.hitNormal, seed);
+                }
+                incident += min(sampleRadiance, 12.f);
+            }
+            ambient=diffuseAlbedo*(incident/float(giSamples))*ao*Constants.pad1;
+            if(historyValid) {
+                // Scale the history weight with the sample budget so accumulated
+                // quality remains comparable to the full per-frame sample count.
+                float historyWeight=pow(.88f,float(giSamples)/float(configuredSamples));
+                ambient=lerp(ambient,history.rgb,historyWeight);
+            }
+            DiffuseGI[DispatchRaysIndex().xy]=float4(min(ambient,16.f),RayTCurrent());
+            ambient=0;
+        }
+    } else {
+        ambient=DiffuseEnvironment(normal,diffuseAlbedo,Constants.lightDir.xyz,Constants.lightColor.rgb,Constants.keyLightColor.a)*ao*lerp(.70f,1.f,cloudShadow);
     }
 
     // Raytraced Reflection with Physical PBR Roughness & Fresnel Falloff
@@ -667,11 +749,11 @@ void ClosestHit(inout RayPayload payload, in BuiltInTriangleIntersectionAttribut
         reflectPayload.color = float4(0, 0, 0, 0);
         reflectPayload.recursionDepth = payload.recursionDepth + 1;
 
-        TraceRay(Scene, RAY_FLAG_FORCE_OPAQUE, 0xFF, 0, 0, 0, reflectRay, reflectPayload);
+        TraceRay(Scene, RAY_FLAG_FORCE_OPAQUE, 0x01, 0, 0, 0, reflectRay, reflectPayload);
         if(reflectPayload.isHit)payload.specularHitDistance=length(reflectPayload.hitPos-worldPos);
         
         if (!reflectPayload.isHit) {
-            reflectPayload.color = float4(EnvironmentSky(reflectRay.Direction,Constants.lightDir.xyz,Constants.lightColor.rgb,false) * 0.5f, 1.0f);
+            reflectPayload.color = float4(EnvironmentSky(reflectRay.Direction,Constants.lightDir.xyz,Constants.lightColor.rgb,Constants.keyLightColor.a,false) * 0.5f, 1.0f);
         }
 
         // Schlick Fresnel & Physical Quadratic Roughness Decay (eliminates artificial glare on rough/shadowed surfaces)
@@ -685,7 +767,7 @@ void ClosestHit(inout RayPayload payload, in BuiltInTriangleIntersectionAttribut
         reflectColor = clamp(reflectPayload.color.rgb, 0.0f, 4.0f) * F_env * reflectStrength;
     }
 
-    float3 baseColor = EvaluateDirectBRDF(normal,viewDir,lightDir,albedo,roughness,metallic,md.reflectance)*Constants.lightColor.rgb*totalShadow+ambient;
+    float3 baseColor = EvaluateDirectBRDF(normal,viewDir,lightDir,albedo,roughness,metallic,md.reflectance)*Constants.keyLightColor.rgb*totalShadow+ambient;
     float3 outCol = baseColor + reflectColor + emission;
     if(!Constants.pathTracingEnabled) outCol+=EvaluateLocalLights(worldPos,normal,viewDir,albedo,roughness,metallic,md.reflectance);
     if (!all(isfinite(outCol))) outCol = float3(0.0f, 0.0f, 0.0f);

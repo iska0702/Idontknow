@@ -509,7 +509,7 @@ bool RainSystem::CreateBuffers(size_t maxStreaks, size_t maxSplashes) {
 #endif
 
 void RainSystem::SpawnSplash(const XMFLOAT3& pos, const XMFLOAT3& normal) {
-    if (!m_settings.surface.enabled || m_splashes.empty()) return;
+    if (!m_settings.rainPhysicsEnabled || !m_settings.surface.enabled || m_splashes.empty()) return;
     const bool steep = std::abs(normal.y) < .65f;
     if (steep && m_settings.surface.surfaceFlowEnabled && m_settings.surface.trailStrength > 0.f) {
         auto& trail = m_splashes[m_nextSplashIndex];
@@ -605,6 +605,16 @@ void RainSystem::Update(float dt, const XMFLOAT3& cameraPos, const std::vector<C
 
     // 1. Realistic Wetness & Puddle Dynamic Simulation (Delayed water appearance & drying over time)
     const bool isSnow = m_settings.weather == WeatherPreset::Snow;
+    const bool surfaceCollision = m_settings.UsesSurfaceCollision();
+    const bool rainPhysics = !isSnow && m_settings.rainPhysicsEnabled;
+    if (!rainPhysics) {
+        m_splashes.clear();
+        m_nextSplashIndex=0;
+        if (!isSnow) {
+            m_recentCollisions=0;
+            m_debugStats.collisionHitsPerSec=0;
+        }
+    }
     bool isRaining = m_settings.enabled && !isSnow && (m_settings.intensity > 0.01f);
 
     if (isRaining && m_settings.surface.enabled) {
@@ -673,7 +683,7 @@ void RainSystem::Update(float dt, const XMFLOAT3& cameraPos, const std::vector<C
         return;
     }
 
-    if(m_splashes.empty()){m_splashes.resize(8192);m_nextSplashIndex=0;}
+    if(rainPhysics && m_splashes.empty()){m_splashes.resize(8192);m_nextSplashIndex=0;}
 
     // Target particle count
     size_t targetCount = m_settings.useCustomParticleCount 
@@ -737,10 +747,8 @@ void RainSystem::Update(float dt, const XMFLOAT3& cameraPos, const std::vector<C
             }
         }
 
-        // Velocity: Wind + Gravity + Drop seed variation
-        drop.velocity.x = windFinal.x + (drop.randomSeed - 0.5f) * 1.5f;
-        drop.velocity.z = windFinal.z + (drop.randomSeed - 0.5f) * 1.5f;
-        drop.velocity.y = -m_settings.fallSpeed * (0.85f + 0.3f * drop.randomSeed);
+        // Rain always falls vertically, including when surface impacts are enabled.
+        drop.velocity = m_settings.RainVelocity(drop.randomSeed);
         if (isSnow) {
             const float phase = m_accumulatedTime * (1.3f + drop.randomSeed) + drop.randomSeed * 31.f;
             drop.velocity.x = windFinal.x + sinf(phase) * .65f;
@@ -771,7 +779,7 @@ void RainSystem::Update(float dt, const XMFLOAT3& cameraPos, const std::vector<C
         XMFLOAT3 hitNormal = { 0.0f, 1.0f, 0.0f };
 
         // Collision & Shelter tests if surface interaction is enabled
-        if (m_settings.surface.enabled && trace) {
+        if (surfaceCollision && trace) {
             const auto overlaps = [](float start, float end, float low, float high) {
                 return (std::min)(start, end) <= high && (std::max)(start, end) >= low;
             };
@@ -781,7 +789,7 @@ void RainSystem::Update(float dt, const XMFLOAT3& cameraPos, const std::vector<C
                     overlaps(prevPos.z, drop.position.z, box.minPoint.z, box.maxPoint.z);
             });
             if (candidate) collided = trace(prevPos, drop.position, hitPos, hitNormal);
-        } else if (m_settings.surface.enabled) {
+        } else if (surfaceCollision) {
             // A. Check against all 3D scene boxes (buildings, cubes, models)
             if (!collisionBoxes.empty()) {
                 for (const auto& box : collisionBoxes) {
@@ -926,7 +934,7 @@ void RainSystem::Update(float dt, const XMFLOAT3& cameraPos, const std::vector<C
             continue;
         }
 
-        if (isSnow || !m_settings.surface.enabled ||
+        if (!rainPhysics || !m_settings.surface.enabled ||
             (s.type == 3 ? !m_settings.surface.surfaceFlowEnabled : !m_settings.surface.splashesEnabled)) {
             s.active = false;
             continue;

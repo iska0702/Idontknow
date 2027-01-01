@@ -92,6 +92,8 @@ struct Meshlet {
     uint32_t ParentID;
     XMFLOAT3 ConeNormal;
     float ConeCutoff;
+    uint32_t LocalVertices[64];
+    uint32_t PackedTriangles[126];
 };
 
 constexpr uint32_t MAX_LOD_COUNT = 3;
@@ -333,6 +335,8 @@ struct SceneConstantBuffer {
     XMFLOAT4 spotShadowIndices;
     XMMATRIX pointShadowViewProj[12];
     XMFLOAT4 pointShadowParams;
+    XMFLOAT4 keyLightDir;   // sun by day, moon at night
+    XMFLOAT4 keyLightColor; // w: moonlight
 };
 
 struct RaytracingConstants {
@@ -363,6 +367,8 @@ struct RaytracingConstants {
     XMFLOAT4X4 giPreviousViewProjection = {};
     XMFLOAT4 giPreviousCamera = {};
     XMFLOAT4 celestial = {};
+    XMFLOAT4 keyLightDir = {};
+    XMFLOAT4 keyLightColor = {};
 };
 
 } // namespace EngineRender

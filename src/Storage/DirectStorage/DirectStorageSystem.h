@@ -14,7 +14,7 @@ namespace EngineStorage {
 using Microsoft::WRL::ComPtr;
 
 /**
- * @brief Microsoft DirectStorage (dstorage.dll) runtime manager for MyEngine.
+ * @brief Microsoft DirectStorage (dstorage.dll) runtime manager for Idontknow.
  * Handles fast asynchronous file-to-GPU/CPU streaming, GPU decompression (GDeflate),
  * queue management, and hardware BypassIO acceleration.
  */

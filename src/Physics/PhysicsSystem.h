@@ -160,6 +160,9 @@ public:
     std::vector<DirectX::XMFLOAT3> GetColliderWireframe(uint32_t modelId) const;
     bool GetColliderBounds(uint32_t modelId, DirectX::XMFLOAT3& minimum, DirectX::XMFLOAT3& maximum) const;
     void RemoveActorForModel(uint32_t modelId);
+#if defined(_WIN32)
+    void ReleaseGrabbedBody(const physx::PxRigidActor* actor); // Call before releasing a body
+#endif
     void SetActorTransform(uint32_t modelId, const DirectX::XMFLOAT3& pos, const DirectX::XMFLOAT3& rot);
     
     // Physics interaction

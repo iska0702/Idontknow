@@ -11,7 +11,7 @@ if (!$cmake -or !$ninja) {
     $cmake = Join-Path $bundled 'CMake/bin/cmake.exe'
     $ninja = Join-Path $bundled 'Ninja/ninja.exe'
 }
-$build = Join-Path $sdk 'build-myengine'
+$build = Join-Path $sdk 'build-idontknow'
 & $cmake -S "$source/compiler/public" -B $build -G Ninja "-DCMAKE_MAKE_PROGRAM=$ninja" `
     -DCMAKE_BUILD_TYPE=release "-DPHYSX_ROOT_DIR=$source" -DTARGET_BUILD_PLATFORM=windows `
     -DPX_BUILDSNIPPETS=OFF -DPX_BUILDPVDRUNTIME=OFF -DPX_GENERATE_GPU_PROJECTS=OFF `

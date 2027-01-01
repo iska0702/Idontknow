@@ -197,6 +197,8 @@ void Renderer::WriteTechnologyState(const std::string& path){
     std::ofstream state(path+".txt");
     state<<"antialiasing technique "<<int(m_upscaleTechnique)<<" quality "<<int(m_upscaleQuality)<<" taa "<<m_taaEnabled<<" dlss_active "<<m_dlssActive<<" xess_active "<<m_xessActive<<" render "<<m_renderWidth<<'x'<<m_renderHeight<<" display "<<m_width<<'x'<<m_height<<'\n';
     state<<"render_backend mesh "<<m_meshShadersAvailable<<" dxr_capability "<<m_dxrAvailable<<" mesh_dispatches "<<m_meshDispatches<<" vertex_draws "<<m_vertexDraws<<" compute_dispatches "<<m_computeDispatches<<" depth_mips "<<m_depthPyramidDispatches<<'\n';
+    state<<"rtx_mega_geometry supported "<<m_megaGeometryAvailable<<" enabled "<<m_megaGeometryEnabled
+         <<" shading "<<m_megaGeometryShadingAvailable<<" full_instances "<<m_megaGeometryFullInstances<<" shadow_only_instances "<<m_megaGeometryShadowOnlyInstances<<" cluster_blas_builds "<<m_megaGeometryBuilds<<" clas_builds "<<m_megaGeometryClusters<<" clas_reused "<<m_megaGeometryCacheHits<<" clas_resident_bytes "<<m_megaGeometryResidentBytes<<" scratch_allocations "<<m_megaScratchAllocations<<" scratch_bytes "<<(m_megaScratch?m_megaScratch->GetDesc().Width:0)<<'\n';
     state<<"pipeline_cache hits "<<m_pipelineCache.hits<<" misses "<<m_pipelineCache.misses<<" failed "<<m_pipelineCache.failed<<'\n';
     state<<"gpu_pass_ms";for(auto value:m_gpuPassTimes)state<<' '<<value;state<<'\n';
 #if defined(ENGINE_EDITOR)

@@ -1,23 +1,28 @@
 #ifndef ENGINE_ENVIRONMENT_COMMON
 #define ENGINE_ENVIRONMENT_COMMON
 // Surface lighting excludes the solar disk; direct sun is evaluated separately.
-float3 EnvironmentSky(float3 dir,float3 lightDir,float3 lightColor,bool disk){
+// moonlight is the alpha channel of the key light colour: 0 by day, moon intensity at night.
+float3 EnvironmentSky(float3 dir,float3 lightDir,float3 lightColor,float moonlight,bool disk){
+    float t=pow(saturate(dir.y),.6f);
+    float3 nightSky=lerp(float3(.030,.042,.070),float3(.014,.021,.040),t)*moonlight;
+    // The sky keeps lighting the ground for a while after the sun has set.
+    float afterglow=smoothstep(-.20f,-.01f,-lightDir.y)*(1-smoothstep(-.01f,.12f,-lightDir.y));
+    nightSky+=lerp(float3(.17,.13,.15),float3(.10,.11,.17),t)*afterglow;
     float intensity=dot(lightColor,0.333333f.xxx);
-    if(intensity<=.0001f)return 0;
+    if(intensity<=.0001f)return nightSky;
     float elevation=-lightDir.y;
     float night=max(saturate((.15f-intensity)*8),saturate(-elevation*5));
     float daylight=(1-night)*saturate(elevation*5+.1f);
     float sunset=saturate(1-smoothstep(-.05f,.35f,elevation))*daylight;
-    float t=pow(saturate(dir.y),.6f);
     float3 sky=lerp(float3(.35,.45,.60),float3(.12,.22,.42),t)*(daylight-sunset);
     sky+=lerp(float3(.65,.32,.12),float3(.15,.12,.25),t)*sunset;
     sky+=lerp(float3(.012,.018,.035),float3(.006,.010,.020),t)*(night*2);
     if(disk){float facing=dot(dir,normalize(-lightDir));sky+=8*smoothstep(.999f,.9995f,facing)*daylight;}
-    return max(sky*lightColor,0);
+    return max(sky*lightColor,0)+nightSky;
 }
-float3 DiffuseEnvironment(float3 normal,float3 diffuseAlbedo,float3 lightDir,float3 lightColor){
-    float3 sky=EnvironmentSky(float3(0,1,0),lightDir,lightColor,false);
-    float3 ground=EnvironmentSky(float3(0,-1,0),lightDir,lightColor,false)*.35f;
+float3 DiffuseEnvironment(float3 normal,float3 diffuseAlbedo,float3 lightDir,float3 lightColor,float moonlight){
+    float3 sky=EnvironmentSky(float3(0,1,0),lightDir,lightColor,moonlight,false);
+    float3 ground=EnvironmentSky(float3(0,-1,0),lightDir,lightColor,moonlight,false)*.35f;
     return diffuseAlbedo*lerp(ground,sky,saturate(normal.y*.5f+.5f))*.45f;
 }
 #endif

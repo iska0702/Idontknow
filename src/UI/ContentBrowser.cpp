@@ -20,8 +20,48 @@
 #include <thread>
 #include <future>
 #include <chrono>
+#include <mutex>
 
 namespace EngineUI {
+
+// All names and paths in the editor are UTF-8. path::string() uses the Windows
+// code page: it breaks Cyrillic names and throws for anything outside that page.
+static std::string PathText(const std::filesystem::path& path) { return EngineProject::Utf8(path); }
+static std::string GenericPathText(const std::filesystem::path& path) {
+    auto text = path.generic_u8string();
+    return {text.begin(), text.end()};
+}
+
+#if defined(_WIN32)
+static void OpenWithShell(const std::filesystem::path& path) {
+    ShellExecuteW(nullptr, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+
+static bool ChooseFile(const wchar_t* filter, const wchar_t* title, std::filesystem::path& selected) {
+    std::vector<wchar_t> buffer(32768);
+    OPENFILENAMEW dialog = {};
+    dialog.lStructSize = sizeof(dialog);
+    dialog.lpstrFilter = filter;
+    dialog.lpstrFile = buffer.data();
+    dialog.nMaxFile = static_cast<DWORD>(buffer.size());
+    dialog.lpstrTitle = title;
+    dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (!GetOpenFileNameW(&dialog)) return false;
+    selected = buffer.data();
+    return true;
+}
+#else
+static void OpenWithShell(const std::filesystem::path&) {}
+static bool ChooseFile(const wchar_t*, const wchar_t*, std::filesystem::path&) { return false; }
+#endif
+
+struct ContentBrowser::TranscodeJob {
+    std::mutex mutex;
+    std::string logs;
+    std::string resultName;
+    bool finished = false;
+    bool success = false;
+};
 
 ContentBrowser& ContentBrowser::Get() {
     static ContentBrowser s_instance;
@@ -60,7 +100,7 @@ void ContentBrowser::Initialize(Renderer* renderer) {
 
     ScanDirectory(m_currentDirectory);
     m_initialized = true;
-    LOG("ContentBrowser: Initialized at root " << m_rootContentPath.string());
+    LOG("ContentBrowser: Initialized at root " << PathText(m_rootContentPath));
 #endif
 }
 
@@ -81,7 +121,7 @@ AssetType ContentBrowser::DetectAssetType(const std::filesystem::path& path) con
     std::error_code ec;
     if (std::filesystem::is_directory(path, ec)) return AssetType::Folder;
 
-    std::string ext = path.extension().string();
+    std::string ext = PathText(path.extension());
     std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
 
     if (ext == ".fbx" || ext == ".obj" || ext == ".gltf" || ext == ".glb" || ext == ".dae") return AssetType::Model3D;
@@ -140,15 +180,15 @@ void ContentBrowser::ScanDirectory(const std::filesystem::path& dir) {
     for (const auto& entry : std::filesystem::directory_iterator(m_currentDirectory, std::filesystem::directory_options::skip_permission_denied, ec)) {
         AssetEntry item;
         item.fullPath = entry.path();
-        item.filename = entry.path().filename().string();
-        item.extension = entry.path().extension().string();
-        item.name = entry.path().stem().string();
+        item.filename = PathText(entry.path().filename());
+        item.extension = PathText(entry.path().extension());
+        item.name = PathText(entry.path().stem());
         item.isDirectory = entry.is_directory(ec);
         item.type = DetectAssetType(entry.path());
 
         // Relative path to root
         try {
-            item.relativePath = std::filesystem::relative(entry.path(), m_rootContentPath.parent_path()).string();
+            item.relativePath = PathText(std::filesystem::relative(entry.path(), m_rootContentPath.parent_path()));
             std::replace(item.relativePath.begin(), item.relativePath.end(), '\\', '/');
         } catch (...) {
             item.relativePath = item.filename;
@@ -178,18 +218,9 @@ void ContentBrowser::ScanDirectory(const std::filesystem::path& dir) {
 }
 
 bool ContentBrowser::ImportModelFileDialog(Renderer* renderer, Camera* camera) {
-    char fileBuffer[4096] = {};
-    OPENFILENAMEA ofn = {};
-    ofn.lStructSize = sizeof(OPENFILENAMEA);
-    ofn.hwndOwner = NULL;
-    ofn.lpstrFilter = "3D Models (*.fbx;*.obj;*.gltf;*.glb)\0*.fbx;*.obj;*.gltf;*.glb\0Wavefront OBJ (*.obj)\0*.obj\0Autodesk FBX (*.fbx)\0*.fbx\0glTF / GLB (*.gltf;*.glb)\0*.gltf;*.glb\0All Files (*.*)\0*.*\0";
-    ofn.lpstrFile = fileBuffer;
-    ofn.nMaxFile = sizeof(fileBuffer);
-    ofn.lpstrTitle = "Select 3D Model to Import into project Content";
-    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-
-    if (GetOpenFileNameA(&ofn)) {
-        std::filesystem::path srcPath(fileBuffer);
+    std::filesystem::path srcPath;
+    if (ChooseFile(L"3D Models (*.fbx;*.obj;*.gltf;*.glb)\0*.fbx;*.obj;*.gltf;*.glb\0Wavefront OBJ (*.obj)\0*.obj\0Autodesk FBX (*.fbx)\0*.fbx\0glTF / GLB (*.gltf;*.glb)\0*.gltf;*.glb\0All Files (*.*)\0*.*\0",
+            L"Select 3D Model to Import into project Content", srcPath)) {
         std::error_code ec;
 
         // Destination: project Content/Models or current subfolder
@@ -206,10 +237,10 @@ bool ContentBrowser::ImportModelFileDialog(Renderer* renderer, Camera* camera) {
 
         // Also copy companion textures or .mtl if present in source directory
         std::filesystem::path srcDir = srcPath.parent_path();
-        std::string stem = srcPath.stem().string();
+        std::string stem = PathText(srcPath.stem());
         for (const auto& companion : std::filesystem::directory_iterator(srcDir, ec)) {
             if (companion.is_regular_file(ec)) {
-                std::string compExt = companion.path().extension().string();
+                std::string compExt = PathText(companion.path().extension());
                 std::transform(compExt.begin(), compExt.end(), compExt.begin(), ::tolower);
                 if (compExt == ".mtl" || compExt == ".png" || compExt == ".jpg" || compExt == ".jpeg" || compExt == ".dds" || compExt == ".tga") {
                     std::filesystem::path compDest = targetDir / companion.path().filename();
@@ -229,10 +260,10 @@ bool ContentBrowser::ImportModelFileDialog(Renderer* renderer, Camera* camera) {
         }
 
         if (renderer) {
-            renderer->SpawnDynamicRenderModel(destPath.string().c_str(), spawnPos);
+            renderer->SpawnDynamicRenderModel(PathText(destPath).c_str(), spawnPos);
         }
 
-        m_statusMessage = "Imported " + srcPath.filename().string() + " to " + targetDir.filename().string() + " and spawned into scene!";
+        m_statusMessage = "Imported " + PathText(srcPath.filename()) + " to " + PathText(targetDir.filename()) + " and spawned into scene!";
         m_statusTimer = 5.0f;
         m_statusIsError = false;
         return true;
@@ -241,18 +272,9 @@ bool ContentBrowser::ImportModelFileDialog(Renderer* renderer, Camera* camera) {
 }
 
 bool ContentBrowser::ImportVideoFileDialog() {
-    char fileBuffer[4096] = {};
-    OPENFILENAMEA ofn = {};
-    ofn.lStructSize = sizeof(OPENFILENAMEA);
-    ofn.hwndOwner = NULL;
-    ofn.lpstrFilter = "Video Files (*.mp4;*.mkv;*.avi;*.mov;*.webm)\0*.mp4;*.mkv;*.avi;*.mov;*.webm\0MP4 Video (*.mp4)\0*.mp4\0Matroska Video (*.mkv)\0*.mkv\0All Files (*.*)\0*.*\0";
-    ofn.lpstrFile = fileBuffer;
-    ofn.nMaxFile = sizeof(fileBuffer);
-    ofn.lpstrTitle = "Select Video to Transcode to AV1 and Import into project Content";
-    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-
-    if (GetOpenFileNameA(&ofn)) {
-        std::filesystem::path srcPath(fileBuffer);
+    std::filesystem::path srcPath;
+    if (ChooseFile(L"Video Files (*.mp4;*.mkv;*.avi;*.mov;*.webm)\0*.mp4;*.mkv;*.avi;*.mov;*.webm\0MP4 Video (*.mp4)\0*.mp4\0Matroska Video (*.mkv)\0*.mkv\0All Files (*.*)\0*.*\0",
+            L"Select Video to Transcode to AV1 and Import into project Content", srcPath)) {
         std::filesystem::path targetDir = m_currentDirectory;
         if (targetDir == m_rootContentPath) {
             targetDir = m_rootContentPath / "Videos";
@@ -263,76 +285,105 @@ bool ContentBrowser::ImportVideoFileDialog() {
 }
 
 bool ContentBrowser::TranscodeVideoToAV1(const std::filesystem::path& inputPath, const std::filesystem::path& targetDir) {
+    if (m_isTranscoding) {
+        m_statusMessage = "Another video is still being transcoded.";
+        m_statusTimer = 4.0f;
+        m_statusIsError = true;
+        return false;
+    }
     std::error_code ec;
     std::filesystem::create_directories(targetDir, ec);
 
-    std::string stem = inputPath.stem().string();
-    std::filesystem::path outputPath = targetDir / (stem + ".av1.mp4");
+    auto outputName = inputPath.stem();
+    outputName += ".av1.mp4";
+    const std::filesystem::path outputPath = targetDir / outputName;
 
     m_isTranscoding = true;
     m_showTranscodingModal = true;
-    m_transcodingFileName = inputPath.filename().string();
-    m_transcodeLogs = "Starting AV1 Transcoding for: " + inputPath.string() + "\n";
-    m_transcodeLogs += "Target Destination: " + outputPath.string() + "\n\n";
+    m_transcodingFileName = PathText(inputPath.filename());
+    m_transcodeLogs = "Starting AV1 Transcoding for: " + PathText(inputPath) + "\n";
+    m_transcodeLogs += "Target Destination: " + PathText(outputPath) + "\n\n";
 
-    std::thread([this, inputPath, outputPath]() {
-        char exePath[MAX_PATH] = {};
-        GetModuleFileNameA(NULL, exePath, MAX_PATH);
-        std::filesystem::path exeDir = std::filesystem::path(exePath).parent_path();
-        std::filesystem::path scriptPath = exeDir.parent_path() / "tools" / "Content" / "transcode_to_av1.ps1";
+    // The worker owns nothing but this job; the UI collects results in PollTranscoding().
+    auto job = std::make_shared<TranscodeJob>();
+    job->logs = m_transcodeLogs;
+    job->resultName = PathText(outputPath.filename());
+    m_transcodeJob = job;
 
-        std::string cmd = "powershell.exe -ExecutionPolicy Bypass -NoProfile -File \"" + scriptPath.string() +
-                          "\" -InputPath \"" + inputPath.string() +
-                          "\" -OutputPath \"" + outputPath.string() + "\"";
-
-        FILE* pipe = _popen(cmd.c_str(), "r");
-        if (!pipe) {
-            m_transcodeLogs += "ERROR: Failed to launch AV1 Transcoder process!\n";
-            m_isTranscoding = false;
-            m_transcodeSuccess = false;
-            return;
-        }
-
-        char buffer[256];
-        while (fgets(buffer, sizeof(buffer), pipe) != NULL) {
-            m_transcodeLogs += buffer;
-        }
-        int returnCode = _pclose(pipe);
-
-        m_isTranscoding = false;
-        m_transcodeSuccess = (returnCode == 0);
-        if (m_transcodeSuccess) {
-            m_statusMessage = "Successfully transcoded " + inputPath.filename().string() + " to AV1 (" + outputPath.filename().string() + ")!";
-            m_statusTimer = 6.0f;
-            m_statusIsError = false;
-        } else {
-            m_statusMessage = "AV1 Transcoding failed. Check logs.";
-            m_statusTimer = 6.0f;
-            m_statusIsError = true;
-        }
-        Refresh();
-    }).detach();
+#if defined(_WIN32)
+    try {
+        std::thread([job, inputPath, outputPath]() {
+            bool success = false;
+            try {
+                std::vector<wchar_t> exePath(32768);
+                GetModuleFileNameW(nullptr, exePath.data(), static_cast<DWORD>(exePath.size()));
+                const auto exeDir = std::filesystem::path(exePath.data()).parent_path();
+                const auto scriptPath = exeDir.parent_path() / "tools" / "Content" / "transcode_to_av1.ps1";
+                const std::wstring cmd = L"powershell.exe -ExecutionPolicy Bypass -NoProfile -File \"" + scriptPath.wstring() +
+                    L"\" -InputPath \"" + inputPath.wstring() + L"\" -OutputPath \"" + outputPath.wstring() + L"\"";
+                if (FILE* pipe = _wpopen(cmd.c_str(), L"r")) {
+                    char buffer[256];
+                    while (fgets(buffer, sizeof(buffer), pipe)) {
+                        std::lock_guard<std::mutex> lock(job->mutex);
+                        job->logs += buffer;
+                    }
+                    success = _pclose(pipe) == 0;
+                } else {
+                    std::lock_guard<std::mutex> lock(job->mutex);
+                    job->logs += "ERROR: Failed to launch AV1 Transcoder process!\n";
+                }
+            } catch (const std::exception& error) {
+                success = false;
+                std::lock_guard<std::mutex> lock(job->mutex);
+                job->logs += std::string("ERROR: ") + error.what() + "\n";
+            }
+            std::lock_guard<std::mutex> lock(job->mutex);
+            job->success = success;
+            job->finished = true;
+        }).detach();
+    } catch (const std::exception& error) {
+        std::lock_guard<std::mutex> lock(job->mutex);
+        job->logs += std::string("ERROR: ") + error.what() + "\n";
+        job->finished = true;
+    }
+#else
+    job->logs += "ERROR: Video transcoding is available on Windows only.\n";
+    job->finished = true;
+#endif
 
     return true;
 }
 
-bool ContentBrowser::ImportGenericFileDialog() {
-    char fileBuffer[4096] = {};
-    OPENFILENAMEA ofn = {};
-    ofn.lStructSize = sizeof(OPENFILENAMEA);
-    ofn.hwndOwner = NULL;
-    ofn.lpstrFilter = "All Supported Assets\0*.fbx;*.obj;*.gltf;*.glb;*.png;*.jpg;*.jpeg;*.dds;*.tga;*.hdr;*.mp4;*.mkv;*.hlsl;*.cso;*.ozz;*.bvh;*.json;*.save\0All Files (*.*)\0*.*\0";
-    ofn.lpstrFile = fileBuffer;
-    ofn.nMaxFile = sizeof(fileBuffer);
-    ofn.lpstrTitle = "Select Asset File to Import into project Content";
-    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+void ContentBrowser::PollTranscoding() {
+    if (!m_transcodeJob) return;
+    bool finished = false;
+    std::string resultName;
+    {
+        std::lock_guard<std::mutex> lock(m_transcodeJob->mutex);
+        if (m_transcodeJob->logs.size() != m_transcodeLogs.size()) m_transcodeLogs = m_transcodeJob->logs;
+        finished = m_transcodeJob->finished;
+        m_transcodeSuccess = m_transcodeJob->success;
+        resultName = m_transcodeJob->resultName;
+    }
+    if (!finished) return;
+    m_transcodeJob.reset();
+    m_isTranscoding = false;
+    m_statusMessage = m_transcodeSuccess
+        ? "Successfully transcoded " + m_transcodingFileName + " to AV1 (" + resultName + ")!"
+        : "AV1 Transcoding failed. Check logs.";
+    m_statusTimer = 6.0f;
+    m_statusIsError = !m_transcodeSuccess;
+    Refresh();
+}
 
-    if (GetOpenFileNameA(&ofn)) {
-        std::filesystem::path srcPath(fileBuffer);
+bool ContentBrowser::ImportGenericFileDialog() {
+    std::filesystem::path srcPath;
+    if (ChooseFile(L"All Supported Assets\0*.fbx;*.obj;*.gltf;*.glb;*.png;*.jpg;*.jpeg;*.dds;*.tga;*.hdr;*.mp4;*.mkv;*.hlsl;*.cso;*.ozz;*.bvh;*.json;*.save\0All Files (*.*)\0*.*\0",
+            L"Select Asset File to Import into project Content", srcPath)) {
         std::error_code ec;
 
         // If user picked video file, automatically offer/perform AV1 transcode!
-        std::string ext = srcPath.extension().string();
+        std::string ext = PathText(srcPath.extension());
         std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
         if (ext == ".mp4" || ext == ".mkv" || ext == ".avi" || ext == ".mov") {
             std::filesystem::path targetDir = m_currentDirectory;
@@ -346,7 +397,7 @@ bool ContentBrowser::ImportGenericFileDialog() {
         std::filesystem::copy_file(srcPath, destPath, std::filesystem::copy_options::overwrite_existing, ec);
 
         Refresh();
-        m_statusMessage = "Copied " + srcPath.filename().string() + " into project Content!";
+        m_statusMessage = "Copied " + PathText(srcPath.filename()) + " into project Content!";
         m_statusTimer = 4.0f;
         m_statusIsError = false;
         return true;
@@ -411,7 +462,7 @@ void ContentBrowser::DrawBreadcrumbs() {
     ImGui::SameLine();
 
     for (size_t i = 0; i < parts.size(); ++i) {
-        std::string label = (parts[i] == m_rootContentPath) ? "project Content" : parts[i].filename().string();
+        std::string label = (parts[i] == m_rootContentPath) ? "project Content" : PathText(parts[i].filename());
         if (ImGui::Button((label + "##crumb" + std::to_string(i)).c_str())) {
             m_currentDirectory = parts[i];
             m_history.push_back(m_currentDirectory);
@@ -461,7 +512,7 @@ void ContentBrowser::DrawToolbar(Renderer* renderer, Camera* camera) {
 
     ImGui::SameLine();
     if (ImGui::Button("Open in Explorer")) {
-        ShellExecuteA(NULL, "open", m_currentDirectory.string().c_str(), NULL, NULL, SW_SHOWNORMAL);
+        OpenWithShell(m_currentDirectory);
     }
 
     ImGui::SameLine();
@@ -492,7 +543,7 @@ void ContentBrowser::DrawToolbar(Renderer* renderer, Camera* camera) {
 
 void ContentBrowser::DrawDirectoryTree(const std::filesystem::path& dir) {
     std::error_code ec;
-    std::string folderName = (dir == m_rootContentPath) ? "Content" : dir.filename().string();
+    std::string folderName = (dir == m_rootContentPath) ? "Content" : PathText(dir.filename());
 
     ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_OpenOnArrow | ImGuiTreeNodeFlags_SpanAvailWidth;
     if (dir == m_currentDirectory) {
@@ -511,7 +562,7 @@ void ContentBrowser::DrawDirectoryTree(const std::filesystem::path& dir) {
         flags |= ImGuiTreeNodeFlags_Leaf;
     }
 
-    bool nodeOpen = ImGui::TreeNodeEx((folderName + "##tree" + dir.string()).c_str(), flags);
+    bool nodeOpen = ImGui::TreeNodeEx((folderName + "##tree" + PathText(dir)).c_str(), flags);
 
     if (ImGui::IsItemClicked()) {
         m_currentDirectory = dir;
@@ -546,7 +597,6 @@ void ContentBrowser::DrawAssetGrid(Renderer* renderer, Camera* camera) {
 
     int itemIdx = 0;
     std::filesystem::path deletePath;
-    std::string deleteName;
     for (const auto& item : m_currentItems) {
         // Search Filter
         if (!searchLower.empty()) {
@@ -599,10 +649,10 @@ void ContentBrowser::DrawAssetGrid(Renderer* renderer, Camera* camera) {
         }
 
         if(!item.isDirectory&&ImGui::BeginDragDropSource()){
-            std::string path=item.fullPath.generic_string();ImGui::SetDragDropPayload("IDK_ASSET",path.c_str(),path.size()+1);ImGui::TextUnformatted(item.filename.c_str());ImGui::EndDragDropSource();
+            std::string path=GenericPathText(item.fullPath);ImGui::SetDragDropPayload("IDK_ASSET",path.c_str(),path.size()+1);ImGui::TextUnformatted(item.filename.c_str());ImGui::EndDragDropSource();
         }
         if(item.type==AssetType::Texture&&renderer){
-            auto path=item.fullPath.generic_string();auto it=m_thumbnails.find(path);
+            auto path=GenericPathText(item.fullPath);auto it=m_thumbnails.find(path);
             // Bound the cache; texture decoding remains asynchronous.
             if(it==m_thumbnails.end()&&m_thumbnails.size()<128)it=m_thumbnails.emplace(path,renderer->LoadTexture(path)).first;
             if(it!=m_thumbnails.end())if(auto id=renderer->GetEditorTextureId(it->second)){
@@ -610,7 +660,7 @@ void ContentBrowser::DrawAssetGrid(Renderer* renderer, Camera* camera) {
             }
         }
         if(item.type==AssetType::Model3D&&item.extension==".obj"){
-            auto path=item.fullPath.generic_string();auto it=m_modelThumbnails.find(path);
+            auto path=GenericPathText(item.fullPath);auto it=m_modelThumbnails.find(path);
             if(it==m_modelThumbnails.end()&&!m_thumbnailTask.valid()&&m_modelThumbnails.size()<32){m_thumbnailTaskPath=path;m_thumbnailTask=std::async(std::launch::async,[file=item.fullPath]{return EngineAsset::ReadObjThumbnail(file);});}
             if(it!=m_modelThumbnails.end()){
                 auto a=ImGui::GetItemRectMin();float size=m_thumbnailSize-16;
@@ -629,7 +679,7 @@ void ContentBrowser::DrawAssetGrid(Renderer* renderer, Camera* camera) {
                 ImGui::PopID();
                 break;
             } else if (item.type == AssetType::Level) {
-                EngineLevel::LevelSystem::Get().LoadLevel(item.fullPath.string(), renderer, camera);
+                EngineLevel::LevelSystem::Get().LoadLevel(PathText(item.fullPath), renderer, camera);
                 m_statusMessage = "Loaded Level: " + item.filename;
                 m_statusTimer = 4.0f;
                 m_statusIsError = false;
@@ -640,16 +690,18 @@ void ContentBrowser::DrawAssetGrid(Renderer* renderer, Camera* camera) {
                     DirectX::XMFLOAT3 cFwd = camera->GetForwardVector();
                     spawnPos = { cPos.x + cFwd.x * 3.0f, (std::max)(cPos.y + cFwd.y * 3.0f, 0.5f), cPos.z + cFwd.z * 3.0f };
                 }
-                renderer->SpawnDynamicRenderModel(item.fullPath.string().c_str(), spawnPos);
+                renderer->SpawnDynamicRenderModel(PathText(item.fullPath).c_str(), spawnPos);
                 m_statusMessage = "Spawned " + item.filename + " into scene!";
                 m_statusTimer = 4.0f;
                 m_statusIsError = false;
             } else if(item.extension==".prefab"&&renderer){
-                auto& system=EnginePrefab::PrefabSystem::Get();auto prefab=system.LoadPrefab(item.fullPath.generic_string());
+                auto& system=EnginePrefab::PrefabSystem::Get();std::shared_ptr<EnginePrefab::Prefab> prefab;
+                // Prefab files are still opened through the Windows code page.
+                try{prefab=system.LoadPrefab(item.fullPath.generic_string());}catch(const std::exception&){m_statusMessage="This prefab name cannot be opened. Use Latin letters.";m_statusTimer=4.0f;m_statusIsError=true;}
                 if(prefab){auto pos=camera?camera->GetPosition():DirectX::XMFLOAT3{0,0,0};auto forward=camera?camera->GetForwardVector():DirectX::XMFLOAT3{0,0,1};pos.x+=forward.x*3;pos.z+=forward.z*3;system.InstantiateWithRenderer(prefab->GetName(),renderer,nullptr,pos);}
             } else if (item.type == AssetType::Video) {
                 // Open / play video via default player
-                ShellExecuteA(NULL, "open", item.fullPath.string().c_str(), NULL, NULL, SW_SHOWNORMAL);
+                OpenWithShell(item.fullPath);
             }
         }
 
@@ -671,7 +723,9 @@ void ContentBrowser::DrawAssetGrid(Renderer* renderer, Camera* camera) {
         // Filename Footer (truncated with ellipsis if long)
         std::string displayName = item.filename;
         if (displayName.length() > 14) {
-            displayName = displayName.substr(0, 11) + "...";
+            size_t cut = 11;
+            while (cut > 0 && (static_cast<unsigned char>(displayName[cut]) & 0xC0) == 0x80) --cut; // whole UTF-8 letters
+            displayName = displayName.substr(0, cut) + "...";
         }
         ImVec2 namePos = ImVec2(bMin.x + 6, bMax.y - 18);
         drawList->AddText(namePos, IM_COL32(240, 240, 240, 255), displayName.c_str());
@@ -685,19 +739,19 @@ void ContentBrowser::DrawAssetGrid(Renderer* renderer, Camera* camera) {
             m_selectedAssetPath = item.fullPath;
             if (item.type == AssetType::Level) {
                 if (ImGui::MenuItem("Load Level into Scene")) {
-                    EngineLevel::LevelSystem::Get().LoadLevel(item.fullPath.string(), renderer, camera);
+                    EngineLevel::LevelSystem::Get().LoadLevel(PathText(item.fullPath), renderer, camera);
                     m_statusMessage = "Loaded Level: " + item.filename;
                     m_statusTimer = 4.0f;
                 }
                 if (ImGui::MenuItem("Save Scene to this Level")) {
-                    EngineLevel::LevelSystem::Get().SaveLevel(item.fullPath.string(), renderer, camera);
+                    EngineLevel::LevelSystem::Get().SaveLevel(PathText(item.fullPath), renderer, camera);
                     m_statusMessage = "Saved Scene to: " + item.filename;
                     m_statusTimer = 4.0f;
                 }
                 if (ImGui::MenuItem("Export as world.pak for Server (ServerMaps)")) {
-                    bool ok = EngineLevel::LevelSystem::Get().ExportLevelFileToWorldPak(item.fullPath.string(), "world.pak");
+                    bool ok = EngineLevel::LevelSystem::Get().ExportLevelFileToWorldPak(PathText(item.fullPath), "world.pak");
                     if (ok) {
-                        m_statusMessage = "Exported " + item.filename + " -> D:/MyEngine/ServerMaps/world.pak";
+                        m_statusMessage = "Exported " + item.filename + " -> " + EngineProject::Utf8(EngineLevel::LevelSystem::GetServerMapsDirectory() / "world.pak");
                         m_statusTimer = 5.0f;
                         m_statusIsError = false;
                     } else {
@@ -709,9 +763,9 @@ void ContentBrowser::DrawAssetGrid(Renderer* renderer, Camera* camera) {
                 std::string customPakName = item.name + ".pak";
                 std::string customLabel = "Export as " + customPakName + " for Server (ServerMaps)";
                 if (item.name != "world" && ImGui::MenuItem(customLabel.c_str())) {
-                    bool ok = EngineLevel::LevelSystem::Get().ExportLevelFileToWorldPak(item.fullPath.string(), customPakName);
+                    bool ok = EngineLevel::LevelSystem::Get().ExportLevelFileToWorldPak(PathText(item.fullPath), customPakName);
                     if (ok) {
-                        m_statusMessage = "Exported " + item.filename + " -> D:/MyEngine/ServerMaps/" + customPakName;
+                        m_statusMessage = "Exported " + item.filename + " -> " + EngineProject::Utf8(EngineLevel::LevelSystem::GetServerMapsDirectory() / customPakName);
                         m_statusTimer = 5.0f;
                         m_statusIsError = false;
                     } else {
@@ -734,7 +788,7 @@ void ContentBrowser::DrawAssetGrid(Renderer* renderer, Camera* camera) {
                         DirectX::XMFLOAT3 cFwd = camera->GetForwardVector();
                         spawnPos = { cPos.x + cFwd.x * 3.0f, (std::max)(cPos.y + cFwd.y * 3.0f, 0.5f), cPos.z + cFwd.z * 3.0f };
                     }
-                    renderer->SpawnDynamicRenderModel(item.fullPath.string().c_str(), spawnPos);
+                    renderer->SpawnDynamicRenderModel(PathText(item.fullPath).c_str(), spawnPos);
                     m_statusMessage = "Spawned " + item.filename;
                     m_statusTimer = 4.0f;
                 }
@@ -745,13 +799,16 @@ void ContentBrowser::DrawAssetGrid(Renderer* renderer, Camera* camera) {
                     TranscodeVideoToAV1(item.fullPath, m_currentDirectory);
                 }
                 if (ImGui::MenuItem("Play Video")) {
-                    ShellExecuteA(NULL, "open", item.fullPath.string().c_str(), NULL, NULL, SW_SHOWNORMAL);
+                    OpenWithShell(item.fullPath);
                 }
             }
 
             if (ImGui::MenuItem("Show in Explorer")) {
-                std::string selectCmd = "/select,\"" + item.fullPath.string() + "\"";
-                ShellExecuteA(NULL, "open", "explorer.exe", selectCmd.c_str(), NULL, SW_SHOWNORMAL);
+#if defined(_WIN32)
+                auto nativePath = item.fullPath;
+                const std::wstring selectCmd = L"/select,\"" + nativePath.make_preferred().wstring() + L"\"";
+                ShellExecuteW(nullptr, L"open", L"explorer.exe", selectCmd.c_str(), nullptr, SW_SHOWNORMAL);
+#endif
             }
 
             if (ImGui::MenuItem("Copy Relative Path")) {
@@ -763,7 +820,6 @@ void ContentBrowser::DrawAssetGrid(Renderer* renderer, Camera* camera) {
             ImGui::Separator();
             if (ImGui::MenuItem("Delete Asset")) {
                 deletePath = item.fullPath;
-                deleteName = item.filename;
             }
 
             ImGui::EndPopup();
@@ -774,11 +830,8 @@ void ContentBrowser::DrawAssetGrid(Renderer* renderer, Camera* camera) {
     }
 
     if (!deletePath.empty()) {
-        std::error_code ec;
-        std::filesystem::remove_all(deletePath, ec);
-        Refresh();
-        m_statusMessage = "Deleted " + deleteName;
-        m_statusTimer = 4.0f;
+        m_deletePath = deletePath;
+        m_openDeleteModal = true;
     }
 
     // Window background right-click context menu (empty space)
@@ -787,7 +840,7 @@ void ContentBrowser::DrawAssetGrid(Renderer* renderer, Camera* camera) {
             Refresh();
         }
         if (ImGui::MenuItem(" Open Current Folder in Explorer")) {
-            ShellExecuteA(NULL, "open", m_currentDirectory.string().c_str(), NULL, NULL, SW_SHOWNORMAL);
+            OpenWithShell(m_currentDirectory);
         }
         ImGui::Separator();
         if (ImGui::MenuItem(" Create New Empty .level Map")) {
@@ -842,12 +895,58 @@ void ContentBrowser::DrawTranscodingModal() {
     }
 }
 
+void ContentBrowser::DrawDeleteModal() {
+    if (m_openDeleteModal) {
+        ImGui::OpenPopup("Delete asset?");
+        m_openDeleteModal = false;
+    }
+    const ImVec2 center = ImGui::GetMainViewport()->GetCenter();
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (!ImGui::BeginPopupModal("Delete asset?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
+
+    std::error_code ec;
+    const bool isFolder = std::filesystem::is_directory(m_deletePath, ec);
+    ImGui::TextUnformatted(isFolder ? "Move this folder and everything in it to the Recycle Bin?" : "Move this file to the Recycle Bin?");
+    ImGui::TextUnformatted(PathText(m_deletePath.filename()).c_str());
+    ImGui::Spacing();
+    if (ImGui::Button("Move to Recycle Bin")) {
+        bool removed = false;
+#if defined(_WIN32)
+        auto target = std::filesystem::absolute(m_deletePath, ec);
+        std::wstring from = target.make_preferred().wstring();
+        from.push_back(L'\0'); // The shell expects a double-terminated list
+        SHFILEOPSTRUCTW operation = {};
+        operation.wFunc = FO_DELETE;
+        operation.pFrom = from.c_str();
+        // FOF_WANTNUKEWARNING: Windows asks again if the Recycle Bin cannot hold the item.
+        operation.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING;
+        removed = SHFileOperationW(&operation) == 0 && !operation.fAnyOperationsAborted;
+#else
+        std::filesystem::remove_all(m_deletePath, ec);
+        removed = !ec;
+#endif
+        m_statusMessage = (removed ? "Moved to Recycle Bin: " : "Could not delete ") + PathText(m_deletePath.filename());
+        m_statusTimer = 4.0f;
+        m_statusIsError = !removed;
+        m_deletePath.clear();
+        Refresh();
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel")) {
+        m_deletePath.clear();
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+}
+
 void ContentBrowser::DrawUI(Renderer* renderer, Camera* camera) {
 #ifndef ENGINE_RELEASE
     if (!m_initialized) {
         Initialize(renderer);
     }
 
+    PollTranscoding();
     if (!m_isOpen) return;
 
     // Decay status message timer
@@ -886,7 +985,7 @@ void ContentBrowser::DrawUI(Renderer* renderer, Camera* camera) {
         ImGui::Separator();
         ImGui::TextDisabled("Items: %d", (int)m_currentItems.size());
         ImGui::SameLine();
-        ImGui::TextDisabled("| Path: %s", m_currentDirectory.string().c_str());
+        ImGui::TextDisabled("| Path: %s", PathText(m_currentDirectory).c_str());
 
         if (!m_statusMessage.empty()) {
             ImGui::SameLine();
@@ -896,6 +995,7 @@ void ContentBrowser::DrawUI(Renderer* renderer, Camera* camera) {
     }
     ImGui::End();
 
+    DrawDeleteModal();
     DrawTranscodingModal();
 #endif
 }

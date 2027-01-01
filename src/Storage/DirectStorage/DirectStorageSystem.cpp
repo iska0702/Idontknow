@@ -72,7 +72,7 @@ bool DirectStorageSystem::Initialize(ID3D12Device* device) {
     fileQueueDesc.SourceType = DSTORAGE_REQUEST_SOURCE_FILE;
     fileQueueDesc.Capacity = 256;
     fileQueueDesc.Priority = DSTORAGE_PRIORITY_NORMAL;
-    fileQueueDesc.Name = "MyEngine File Queue";
+    fileQueueDesc.Name = "Idontknow File Queue";
     fileQueueDesc.Device = device;
 
     hr = m_factory->CreateQueue(&fileQueueDesc, IID_PPV_ARGS(&m_fileQueue));
@@ -87,7 +87,7 @@ bool DirectStorageSystem::Initialize(ID3D12Device* device) {
     memQueueDesc.SourceType = DSTORAGE_REQUEST_SOURCE_MEMORY;
     memQueueDesc.Capacity = 256;
     memQueueDesc.Priority = DSTORAGE_PRIORITY_NORMAL;
-    memQueueDesc.Name = "MyEngine Memory Queue";
+    memQueueDesc.Name = "Idontknow Memory Queue";
     memQueueDesc.Device = device;
 
     hr = m_factory->CreateQueue(&memQueueDesc, IID_PPV_ARGS(&m_memoryQueue));

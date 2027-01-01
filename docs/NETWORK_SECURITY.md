@@ -43,8 +43,8 @@ TLS защищает передачу и удостоверяет сервер. 
 
 ```powershell
 ./tools/Diagnostics/CheckNetworkSecurity.ps1
-./tests/ServerLifecycle.ps1 -Executable D:/MyEngine/ServerBuild/IdontknowServer.exe
-./tests/ServerTlsLifecycle.ps1 -Executable D:/MyEngine/ServerBuild/IdontknowServer.exe
+./tests/ServerLifecycle.ps1 -Executable "$PWD/ServerBuild/IdontknowServer.exe"
+./tests/ServerTlsLifecycle.ps1 -Executable "$PWD/ServerBuild/IdontknowServer.exe"
 ```
 
 Первый скрипт требует PowerShell 7 и создаёт временные тестовые сертификаты в Diagnostics/TlsFixtures без изменения системного доверия. Тесты проверяют игровой обмен через TLS 1.3, отсутствие открытого текста сообщений в UDP-перехвате, повторы/повреждение шифротекста, внедрение открытого UDP, закрытие сессий, неверное имя, недоверенный CA, просроченный сертификат и отсутствие перехода на открытый транспорт. Тестовые ключи не упаковываются в игру. Журналы: Diagnostics/NetworkRegression.log и Diagnostics/TlsRegression.log.

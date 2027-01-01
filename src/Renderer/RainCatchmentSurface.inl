@@ -2,14 +2,15 @@ namespace {
 class RainCatchmentSurface {
 public:
     void Update(Renderer& renderer, EnginePhysics::PhysicsSystem& physics, double seconds, float rainIntensity,
-                const EngineRain::PrecipitationZone& zone) {
+                const EngineRain::PrecipitationZone& zone, bool rainPhysicsEnabled) {
         auto& water = EnginePhysics::WaterSimulation::Get();
         const auto& settings = water.settings;
         const std::array layout{settings.catchX, settings.catchZ, settings.catchTop, settings.catchWidth};
-        if (revision != water.sceneRevision || bounds != layout || enabled != settings.collectRain) {
+        const bool collect = settings.collectRain && rainPhysicsEnabled;
+        if (revision != water.sceneRevision || bounds != layout || enabled != collect) {
             revision = water.sceneRevision;
             bounds = layout;
-            enabled = settings.collectRain;
+            enabled = collect;
             nextSample = 0;
             pendingTime = rainIntegral = 0;
             if (water.rainMeshId) renderer.RemoveDynamicModel(water.rainMeshId);

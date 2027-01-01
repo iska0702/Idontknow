@@ -461,7 +461,7 @@ document.addEventListener('DOMContentLoaded', () => {
     EngineBridge.send('open_credits');
     openModal('Авторы и технологии движка', `
       <div style="line-height: 1.6; color: #334155; font-size: 14px;">
-        <h3 style="color: #0f172a; font-family: var(--font-game); font-size: 1.3rem; margin-bottom: 8px;">MyEngine / Aetheria Core</h3>
+        <h3 style="color: #0f172a; font-family: var(--font-game); font-size: 1.3rem; margin-bottom: 8px;">Idontknow / Aetheria Core</h3>
         <p style="margin-bottom: 14px;">Высокопроизводительный игровой движок нового поколения на DirectX 12, C++20 и передовых алгоритмах физической симуляции.</p>
         
         <div style="background: rgba(241, 245, 249, 0.8); border: 1px solid #cbd5e1; border-radius: 10px; padding: 14px; margin-bottom: 14px;">
@@ -474,7 +474,7 @@ document.addEventListener('DOMContentLoaded', () => {
             <li><strong>Контроллеры & Аудио:</strong> Sony DualSense Direct HID (Adaptive Triggers, Haptics) & WASAPI Spatial Audio.</li>
           </ul>
         </div>
-        <p style="font-size: 12px; color: #64748b; text-align: center;">© 2026 MyEngine Development Team. All rights reserved.</p>
+        <p style="font-size: 12px; color: #64748b; text-align: center;">© 2026 Idontknow Development Team. All rights reserved.</p>
       </div>
     `);
   });
@@ -486,7 +486,7 @@ document.addEventListener('DOMContentLoaded', () => {
         <div style="width: 56px; height: 56px; border-radius: 50%; background: rgba(239, 68, 68, 0.15); border: 2px solid rgba(239, 68, 68, 0.4); display: flex; align-items: center; justify-content: center; margin: 0 auto 16px auto;">
           <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="#ef4444" stroke-width="2.2"><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/></svg>
         </div>
-        <h3 style="font-size: 20px; font-weight: 600; color: #f8fafc; margin-bottom: 8px;">Выйти из MyEngine?</h3>
+        <h3 style="font-size: 20px; font-weight: 600; color: #f8fafc; margin-bottom: 8px;">Выйти из Idontknow?</h3>
         <p style="font-size: 14px; color: #94a3b8; margin-bottom: 24px; line-height: 1.5;">Вы действительно хотите закрыть игру? Несохраненные изменения текущей сессии могут быть утеряны.</p>
         <div style="display: flex; gap: 12px; justify-content: center;">
           <button class="settings-btn danger" id="btn-modal-confirm-exit" style="padding: 12px 32px; font-size: 14px; font-weight: 600; background: #ef4444; color: #ffffff; border: none; border-radius: 8px; cursor: pointer; transition: all 0.2s ease;">

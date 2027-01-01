@@ -1,0 +1,4 @@
+meshoptimizer v0.25
+https://github.com/zeux/meshoptimizer
+Commit 6daea4695c48338363b08022d2fb15deaef6ac09
+Subset: index remapping, vertex fetch optimization and mesh simplification.

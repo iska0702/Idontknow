@@ -28,10 +28,10 @@ public:
     // Read-only migration key for pre-authentication SAVE v1 files.
     static std::vector<uint8_t> GetLegacyKey() {
         std::vector<uint8_t> key(32);
-        const uint64_t w0 = 0x656E69676E45794DULL; // "Idontknow"
-        const uint64_t w1 = 0x6553363532534541ULL; // "AES256Se"
-        const uint64_t w2 = 0x6B63615065727563ULL; // "curePack"
-        const uint64_t w3 = 0x2423402136323032ULL; // "2026!@#$"
+        const uint64_t w0 = 0x6F6E6B746E6F6449ULL; // "Idontkno"
+        const uint64_t w1 = 0x5336353253454177ULL; // "wAES256S"
+        const uint64_t w2 = 0x6361506572756365ULL; // "ecurePac"
+        const uint64_t w3 = 0x234021363230326BULL; // "k2026!@#"
         memcpy(key.data() + 0, &w0, 8);
         memcpy(key.data() + 8, &w1, 8);
         memcpy(key.data() + 16, &w2, 8);

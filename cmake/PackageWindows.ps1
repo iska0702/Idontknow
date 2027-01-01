@@ -110,6 +110,10 @@ if (!$DependenciesOnly) {
     $shaders = Join-Path $outputRoot 'Contents/shaders'
     New-Item -ItemType Directory -Force -Path $shaders | Out-Null
     Copy-Item -Path (Join-Path $sourceRoot 'shaders/*') -Destination $shaders -Recurse -Force
+    foreach ($name in @('raytracing','raytracing_mega')) {
+        & (Join-Path $dxc 'dxc.exe') -T lib_6_5 -Fo (Join-Path $shaders ($name+'_.cso')) (Join-Path $sourceRoot ('shaders/'+$name+'.hlsl'))
+        if ($LASTEXITCODE -ne 0) { throw "DXR shader compilation failed: $name" }
+    }
     Push-Location $outputRoot
     try {
         & (Join-Path $sourceRoot 'tools/Content/pack_all_content.ps1')

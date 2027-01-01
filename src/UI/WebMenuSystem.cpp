@@ -49,7 +49,18 @@ WebMenuSystem::~WebMenuSystem() {
     Shutdown();
 }
 
-static std::string ReadFileContent(const std::wstring& pakPath, const std::vector<std::string>& localPaths) {
+// Engine UI file next to the running build, independent of the working directory.
+static std::filesystem::path EngineUiPath(const char* name) {
+#if defined(_WIN32)
+    wchar_t exePath[MAX_PATH] = {};
+    if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) > 0) {
+        return std::filesystem::path(exePath).parent_path().parent_path() / "src" / "Content" / "UI" / name;
+    }
+#endif
+    return std::filesystem::path("src/Content/UI") / name;
+}
+
+static std::string ReadFileContent(const std::wstring& pakPath, const std::vector<std::filesystem::path>& localPaths) {
     // 1. Try PAK
     auto bytes = Renderer::LoadFromPak(pakPath.c_str());
     if (!bytes.empty()) {
@@ -76,7 +87,7 @@ std::string WebMenuSystem::LoadInlinedHtmlFromPak() {
         "Content/UI/main_menu.html",
         "UI/main_menu.html",
         "../src/Content/UI/main_menu.html",
-        "d:/MyEngine/src/Content/UI/main_menu.html",
+        EngineUiPath("main_menu.html"),
         "Content/UI/index.html",
         "../src/Content/UI/index.html"
     });
@@ -85,7 +96,7 @@ std::string WebMenuSystem::LoadInlinedHtmlFromPak() {
         htmlStr = ReadFileContent(L"Content/UI/tab_menu.html", {
             "Content/UI/tab_menu.html",
             "../src/Content/UI/tab_menu.html",
-            "d:/MyEngine/src/Content/UI/tab_menu.html"
+            EngineUiPath("tab_menu.html")
         });
     }
 
@@ -96,7 +107,7 @@ std::string WebMenuSystem::LoadInlinedHtmlFromPak() {
         "Content/UI/style.css",
         "UI/style.css",
         "../src/Content/UI/style.css",
-        "d:/MyEngine/src/Content/UI/style.css"
+        EngineUiPath("style.css")
     });
 
     // 3. Load app.js
@@ -104,7 +115,7 @@ std::string WebMenuSystem::LoadInlinedHtmlFromPak() {
         "Content/UI/app.js",
         "UI/app.js",
         "../src/Content/UI/app.js",
-        "d:/MyEngine/src/Content/UI/app.js"
+        EngineUiPath("app.js")
     });
 
     // 4. Load main_menu.js
@@ -112,7 +123,7 @@ std::string WebMenuSystem::LoadInlinedHtmlFromPak() {
         "Content/UI/main_menu.js",
         "UI/main_menu.js",
         "../src/Content/UI/main_menu.js",
-        "d:/MyEngine/src/Content/UI/main_menu.js"
+        EngineUiPath("main_menu.js")
     });
 
     // 5. Load tab_menu.js
@@ -120,7 +131,7 @@ std::string WebMenuSystem::LoadInlinedHtmlFromPak() {
         "Content/UI/tab_menu.js",
         "UI/tab_menu.js",
         "../src/Content/UI/tab_menu.js",
-        "d:/MyEngine/src/Content/UI/tab_menu.js"
+        EngineUiPath("tab_menu.js")
     });
 
     // Inline CSS into <style>
@@ -172,7 +183,7 @@ std::wstring WebMenuSystem::GetHtmlContentUri() {
         uiPath = std::wstring(exePath) + L"\\Content\\UI\\index.html";
     }
     if (GetFileAttributesW(uiPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        uiPath = L"d:\\MyEngine\\src\\Content\\UI\\main_menu.html";
+        uiPath = EngineUiPath("main_menu.html").wstring();
     }
     return uiPath;
 }
@@ -589,7 +600,7 @@ void WebMenuSystem::Update(float dt, float fps, Renderer* renderer, Window* wind
 }
 
 void WebMenuSystem::DrawFallbackUI(Renderer* renderer, Window* window, Camera* camera) {
-#if defined(MYENGINE_EDITOR)
+#if defined(IDONTKNOW_EDITOR)
     if (!m_isMenuOpen) return;
 
     ImGui::SetNextWindowPos(ImVec2(30, 30), ImGuiCond_FirstUseEver);

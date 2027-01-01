@@ -84,6 +84,13 @@ struct DebugVisSettings {
 
 struct RainSettings {
     bool enabled = false;
+    bool rainPhysicsEnabled = true; // Surface impacts are independent of wind.
+    bool UsesSurfaceCollision() const {
+        return surface.enabled && (weather == WeatherPreset::Snow || rainPhysicsEnabled);
+    }
+    XMFLOAT3 RainVelocity(float seed) const {
+        return {0.f, -fallSpeed * (.85f + .3f * seed), 0.f};
+    }
     float intensity = 0.75f;
     int particleCount = 7500;
     bool useCustomParticleCount = true;

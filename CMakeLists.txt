@@ -83,13 +83,13 @@ set(CLIENT_SOURCES
     ${NETWORKING_SOURCES}
 )
 
-set(MYENGINE_CLIENT_DEFAULT OFF)
+set(IDONTKNOW_CLIENT_DEFAULT OFF)
 if(WIN32 OR APPLE OR PS4 OR SONY_PS4 OR ORBIS)
-    set(MYENGINE_CLIENT_DEFAULT ON)
+    set(IDONTKNOW_CLIENT_DEFAULT ON)
 endif()
-option(MYENGINE_BUILD_CLIENT "Build the graphical client" ${MYENGINE_CLIENT_DEFAULT})
+option(IDONTKNOW_BUILD_CLIENT "Build the graphical client" ${IDONTKNOW_CLIENT_DEFAULT})
 
-if(MYENGINE_BUILD_CLIENT)
+if(IDONTKNOW_BUILD_CLIENT)
 if (APPLE)
     enable_language(OBJC OBJCXX)
     set(CMAKE_OSX_ARCHITECTURES "arm64" CACHE STRING "Target architectures" FORCE)
@@ -173,7 +173,7 @@ if (APPLE)
     list(APPEND MACOS_CLIENT_SOURCES ${CLIENT_COMMON_SOURCES})
     list(REMOVE_DUPLICATES MACOS_CLIENT_SOURCES)
     add_executable(Idontknow MACOSX_BUNDLE ${MACOS_CLIENT_SOURCES})
-    target_compile_definitions(Idontknow PRIVATE ENGINE_RELEASE=1 MYENGINE_MACOS=1 _MYENGINE_MACOS=1)
+    target_compile_definitions(Idontknow PRIVATE ENGINE_RELEASE=1 IDONTKNOW_MACOS=1 _IDONTKNOW_MACOS=1)
     target_compile_options(Idontknow PRIVATE -Wno-elaborated-enum-base)
     target_include_directories(Idontknow PRIVATE src/Core src/Renderer src/Input src/Audio src/Storage src/Sequencer ThirdParty/Libraries/EngineDependencies ThirdParty/Libraries/EngineDependencies/lua54/lua-5.4.7/src src/Platform/WindowsCompat ThirdParty/Discord/discord_social_sdk/include)
 
@@ -456,6 +456,32 @@ if(BUILD_TESTING AND TARGET IdontknowServer)
                 "${CHARACTER_PHYSX_DIR}/${PHYSX_DLL}.dll" "$<TARGET_FILE_DIR:RagdollRegression>")
         endforeach()
         add_test(NAME ragdoll_regression COMMAND RagdollRegression)
+        add_executable(RagdollSkeletonRegression tests/RagdollSkeletonRegression.cpp
+            src/Animation/BoneClassifierAI.cpp src/Animation/Ozz/OzzRuntime.cpp
+            src/Animation/Ozz/OzzImporter.cpp src/Animation/Ozz/OzzSerializer.cpp
+            ThirdParty/Libraries/EngineDependencies/ufbx.c)
+        target_include_directories(RagdollSkeletonRegression PRIVATE ${MOUSE_TEST_INCLUDE_DIRECTORIES})
+        target_compile_definitions(RagdollSkeletonRegression PRIVATE NDEBUG NOMINMAX WIN32_LEAN_AND_MEAN)
+        target_compile_options(RagdollSkeletonRegression PRIVATE /utf-8 /EHsc /Gy)
+        target_link_options(RagdollSkeletonRegression PRIVATE /OPT:REF)
+        foreach(PHYSX_LIB PhysX PhysXCommon PhysXFoundation PhysXExtensions_static PhysXPvdSDK_static)
+            target_link_libraries(RagdollSkeletonRegression PRIVATE "${CHARACTER_PHYSX_DIR}/${PHYSX_LIB}.lib")
+        endforeach()
+        add_test(NAME ragdoll_skeleton_regression COMMAND RagdollSkeletonRegression
+            "${CMAKE_SOURCE_DIR}/src/Content/Characters/RagdollSkeleton/RagdollSkeleton.fbx"
+            WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}") # Finds the trained bone names in src/Content
+        add_executable(VehicleDynamicsRegression tests/VehicleDynamicsRegression.cpp)
+        target_include_directories(VehicleDynamicsRegression PRIVATE ${MOUSE_TEST_INCLUDE_DIRECTORIES})
+        target_compile_definitions(VehicleDynamicsRegression PRIVATE NDEBUG NOMINMAX WIN32_LEAN_AND_MEAN)
+        target_compile_options(VehicleDynamicsRegression PRIVATE /utf-8 /EHsc)
+        foreach(PHYSX_LIB PhysX PhysXCommon PhysXFoundation PhysXExtensions_static PhysXVehicle_static PhysXPvdSDK_static)
+            target_link_libraries(VehicleDynamicsRegression PRIVATE "${CHARACTER_PHYSX_DIR}/${PHYSX_LIB}.lib")
+        endforeach()
+        foreach(PHYSX_DLL PhysX PhysXCommon PhysXFoundation)
+            add_custom_command(TARGET VehicleDynamicsRegression POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${CHARACTER_PHYSX_DIR}/${PHYSX_DLL}.dll" "$<TARGET_FILE_DIR:VehicleDynamicsRegression>")
+        endforeach()
+        add_test(NAME vehicle_dynamics_regression COMMAND VehicleDynamicsRegression)
         add_executable(EditorDataRegression tests/EditorDataRegression.cpp src/Level/LevelSystem.cpp)
         target_include_directories(EditorDataRegression PRIVATE "${CMAKE_SOURCE_DIR}/src")
         target_compile_definitions(EditorDataRegression PRIVATE ENGINE_SERVER=1 NOMINMAX WIN32_LEAN_AND_MEAN)

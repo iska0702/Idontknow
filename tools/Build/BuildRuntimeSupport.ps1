@@ -7,11 +7,11 @@ $cooker=Join-Path $root 'Diagnostics/Tools/StreamingCooker/CookStreamingTexture.
 if(Get-Process Idontknow -ErrorAction SilentlyContinue){throw 'Close the editor/game before preparing engine SDK runtimes'}
 if(!(Test-Path -LiteralPath $editor)-or !(Test-Path -LiteralPath $cooker)){throw 'Build the Windows editor once before preparing its runtime support'}
 $stage=Join-Path $root '.ProjectBuild'
-$previousInternal=$env:IDK_INTERNAL_PROJECT_BUILD;$previousContent=$env:IDK_PROJECT_CONTENT;$previousRuntime=$env:IDK_RUNTIME_ROOT;$previousSteam=$env:MYENGINE_ENABLE_STEAM
+$previousInternal=$env:IDK_INTERNAL_PROJECT_BUILD;$previousContent=$env:IDK_PROJECT_CONTENT;$previousRuntime=$env:IDK_RUNTIME_ROOT;$previousSteam=$env:IDONTKNOW_ENABLE_STEAM
 try{
     $env:IDK_INTERNAL_PROJECT_BUILD='1';$env:IDK_PROJECT_CONTENT=$previousContent;$env:IDK_RUNTIME_ROOT=$null
     foreach($platform in $Platforms){
-        if($platform-eq "steam"){$env:MYENGINE_ENABLE_STEAM="1"}
+        if($platform-eq "steam"){$env:IDONTKNOW_ENABLE_STEAM="1"}
         if($platform-eq 'standalone'-and $StandaloneBuild){$source=(Resolve-Path -LiteralPath $StandaloneBuild).Path}
         else{
             & (Join-Path $root 'build.bat') release $platform
@@ -27,7 +27,7 @@ try{
     }
     & (Join-Path $root 'tools/Security/generate_dll_manifest.ps1') -TargetDir (Join-Path (Split-Path $editor) 'ThirdParty') -TargetPak (Join-Path (Split-Path $editor) 'Contents/content01.pak')
 }finally{
-    $env:IDK_INTERNAL_PROJECT_BUILD=$previousInternal;$env:IDK_PROJECT_CONTENT=$previousContent;$env:IDK_RUNTIME_ROOT=$previousRuntime;$env:MYENGINE_ENABLE_STEAM=$previousSteam
+    $env:IDK_INTERNAL_PROJECT_BUILD=$previousInternal;$env:IDK_PROJECT_CONTENT=$previousContent;$env:IDK_RUNTIME_ROOT=$previousRuntime;$env:IDONTKNOW_ENABLE_STEAM=$previousSteam
     if(Test-Path -LiteralPath $stage){
         if([IO.Path]::GetFullPath($stage)-ne (Join-Path $root '.ProjectBuild')-or ((Get-Item -LiteralPath $stage).Attributes-band [IO.FileAttributes]::ReparsePoint)){throw 'Invalid runtime staging directory'}
         Remove-Item -LiteralPath $stage -Recurse -Force

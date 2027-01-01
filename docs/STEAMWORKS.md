@@ -20,4 +20,4 @@ Explicit builds without Steam:
 ./build.bat release standalone
 ```
 
-`MYENGINE_ENABLE_STEAM=0` disables Steam in default builds. IncrementalBuild.ps1 forwards to a full build with the selected platform. Compiler object caching is disabled; compiler .obj files are deleted after compilation.
+`IDONTKNOW_ENABLE_STEAM=0` disables Steam in default builds. IncrementalBuild.ps1 forwards to a full build with the selected platform. Compiler object caching is disabled; compiler .obj files are deleted after compilation.

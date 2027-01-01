@@ -1,9 +1,9 @@
 # ==========================================================
-# MyEngine Level / Map Data File
+# Idontknow Level / Map Data File
 # Extension: .level (Packed into .pak for release distribution)
 # ==========================================================
 
-FORMAT MyEngine.Level
+FORMAT Idontknow.Level
 VERSION 1
 LEVEL_NAME main
 AUTHOR Developer
@@ -44,7 +44,7 @@ MAT_EMISSION 0
 MAT_IOR 1.5
 UV_TILING 25 25
 PHYSICS_BODY 1
-PHYSICS_SHAPE 1
+PHYSICS_SHAPE 0
 PHYSICS_MASS 0
 PHYSICS_FRICTION 0.6
 PHYSICS_RESTITUTION 0.1

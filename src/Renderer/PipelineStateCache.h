@@ -9,9 +9,39 @@
 #include <mutex>
 #include <chrono>
 #include <atomic>
+#include <sstream>
+#include <algorithm>
 #include "Core/Project.h"
 #include "Core/EngineLog.h"
 namespace EngineRender {
+// Drivers and injected overlays can leak C++ exceptions through D3D12 calls.
+// While active, records which modules were on the stack at the throw.
+class ThrowTrace {
+    inline static thread_local std::string* target=nullptr;
+    std::string* m_previous;
+    void* m_handler;
+    static LONG CALLBACK Record(EXCEPTION_POINTERS* info){
+        if(!target||info->ExceptionRecord->ExceptionCode!=0xE06D7363)return EXCEPTION_CONTINUE_SEARCH;
+        std::string* output=target;target=nullptr; // Keep the first throw, never recurse.
+        void* frames[48]{};const USHORT count=RtlCaptureStackBackTrace(0,48,frames,nullptr);
+        HMODULE last=nullptr;
+        for(USHORT i=0;i<count;++i){
+            HMODULE module=nullptr;
+            if(!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                static_cast<LPCWSTR>(frames[i]),&module)||module==last)continue;
+            last=module;wchar_t path[MAX_PATH]{};GetModuleFileNameW(module,path,MAX_PATH);
+            const wchar_t* name=wcsrchr(path,L'\\');name=name?name+1:path;
+            if(!output->empty())*output+=" < ";
+            for(;*name;++name)*output+=*name<128?char(*name):'?';
+        }
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+public:
+    explicit ThrowTrace(std::string& output):m_previous(target),m_handler(AddVectoredExceptionHandler(1,Record)){target=&output;}
+    ~ThrowTrace(){target=m_previous;if(m_handler)RemoveVectoredExceptionHandler(m_handler);}
+    ThrowTrace(const ThrowTrace&)=delete;
+    ThrowTrace& operator=(const ThrowTrace&)=delete;
+};
 class PipelineStateCache {
     using Clock=std::chrono::steady_clock;
     static constexpr size_t Limit=256ull*1024*1024;
@@ -83,14 +113,35 @@ public:
         }
         EngineLog::Write("Pipeline cache file: "+EngineProject::Utf8(m_file));
     }
+    template<class Call>
+    static HRESULT Guard(const char* name,const char* stage,bool& threw,Call call){
+        std::string modules,message;
+        {
+            ThrowTrace trace(modules);
+            try{return call();}
+            catch(const std::exception& e){message=e.what();}
+            catch(...){message="unknown exception";}
+        }
+        threw=true;
+        EngineLog::Write(std::string("Pipeline EXCEPTION: ")+name+" stage="+stage+" what=\""+message+"\" modules: "+modules);
+        return E_FAIL;
+    }
     template<class Load,class Create>
     HRESULT Acquire(const char* name,const char* kind,const std::wstring& key,REFIID iid,void** output,Load load,Create create){
         const auto start=Clock::now();*output=nullptr;
-        bool hit=false;HRESULT hr=E_FAIL;
-        if(m_library){hr=load();hit=SUCCEEDED(hr);}
+        bool hit=false,threw=false;HRESULT hr=E_FAIL;
+        if(m_library){
+            hr=Guard(name,"load",threw,load);hit=SUCCEEDED(hr);
+            if(threw){
+                // The library is in an unknown state: abandon it and create pipelines directly.
+                (void)m_library.Detach();m_dirty=false;*output=nullptr;
+                EngineLog::Write("Pipeline cache: disabled for this session after an exception");
+            }
+        }
         if(hit)++hits;
         else{
-            ++misses;hr=create();
+            ++misses;threw=false;hr=Guard(name,"create",threw,create);
+            if(threw)*output=nullptr;
             if(SUCCEEDED(hr)&&m_library){
                 Microsoft::WRL::ComPtr<ID3D12PipelineState> pso;
                 if(SUCCEEDED(static_cast<IUnknown*>(*output)->QueryInterface(IID_PPV_ARGS(&pso)))){

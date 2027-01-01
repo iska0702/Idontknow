@@ -76,11 +76,13 @@ void SkinnedMesh::Deform(const std::vector<Matrix4x4>& currentModelMatrices) {
 #if defined(_WIN32)
 void SkinnedMesh::UploadToVertexBuffer(ID3D12Resource* pBuffer) {
     if (!pBuffer || m_deformedVertices.empty()) return;
+    // Never write past a buffer that belongs to another or a reimported model.
+    const size_t byteSize = m_deformedVertices.size() * sizeof(Renderer::Vertex);
+    if (pBuffer->GetDesc().Width < byteSize) return;
 
     void* pData = nullptr;
     D3D12_RANGE readRange = { 0, 0 };
     if (SUCCEEDED(pBuffer->Map(0, &readRange, &pData)) && pData) {
-        size_t byteSize = m_deformedVertices.size() * sizeof(Renderer::Vertex);
         std::memcpy(pData, m_deformedVertices.data(), byteSize);
         D3D12_RANGE writeRange = { 0, byteSize };
         pBuffer->Unmap(0, &writeRange);

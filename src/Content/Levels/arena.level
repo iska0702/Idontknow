@@ -1,8 +1,8 @@
 # ==========================================================
-# MyEngine Level / Map Data File: Arena
+# Idontknow Level / Map Data File: Arena
 # ==========================================================
 
-FORMAT MyEngine.Level
+FORMAT Idontknow.Level
 VERSION 1
 LEVEL_NAME arena
 AUTHOR Developer
@@ -43,7 +43,7 @@ MAT_EMISSION 0
 MAT_IOR 1.5
 UV_TILING 30 30
 PHYSICS_BODY 1
-PHYSICS_SHAPE 1
+PHYSICS_SHAPE 0
 PHYSICS_MASS 0
 PHYSICS_FRICTION 0.7
 PHYSICS_RESTITUTION 0.2

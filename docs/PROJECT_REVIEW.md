@@ -1,4 +1,4 @@
-# Аудит MyEngine — 16 октября 2026
+# Аудит Idontknow — 16 октября 2026
 
 Проверены сборочные точки входа, упаковка ресурсов и основные пути исполнения Windows-клиента и сервера: сцены, сеть, сохранения, рендеринг, загрузка текстур, скрипты, аудио, физика, анимация, AI, prefabs и реестр ресурсов. В инвентаризации — 211 файлов cpp/h/mm движка без встроенных ThirdParty, imgui и отдельного примера Motion-Matching. Глубина проверки различается: подтверждённые ниже ошибки проверены целевыми тестами либо прослеживанием вызовов. Это не построчная верификация всех 211 файлов и не сертификация сторонних SDK.
 
@@ -12,7 +12,7 @@
 - Целевые C++-проверки скомпилированы MSVC из настоящих исходников SceneGraph, SceneNode и сетевых компонентов. Сетевые сценарии выполнены через локальные UDP-сокеты.
 - GUI редактора, GPU-валидация, длительная нагрузка и исполнение на macOS/Linux/PS4 не проверялись. Их работоспособность из Windows-сборки не следует.
 
-Файлы проверок сохранены вне исходников: `C:/Users/iskan/AppData/Local/Temp/MyEngine-review-20261016/` (`checks.cpp`, `server_checks.cpp`, `results.txt`).
+Файлы проверок сохранены вне исходников: `%TEMP%/Idontknow-review-20261016/` (`checks.cpp`, `server_checks.cpp`, `results.txt`).
 
 ## Найденные проблемы
 
@@ -98,7 +98,7 @@
 
 Место: `CMakeLists.txt:344`, `CMakeLists.txt:354–391`.
 
-Windows-клиент ищет Streamline в несуществующем `src/streamline/include`, тогда как фактический SDK лежит в `streamline-sdk-v2.12.0/include`; Renderer.h включает sl.h. У MyEngineServer нет target compile definition ENGINE_SERVER и не добавлены LevelSystem.cpp и ServerAntiCheat.cpp, хотя DedicatedServer/NetworkServer используют их реализации. Вне Windows сервер всё равно линкуется с ws2_32.lib и advapi32.lib.
+Windows-клиент ищет Streamline в несуществующем `src/streamline/include`, тогда как фактический SDK лежит в `streamline-sdk-v2.12.0/include`; Renderer.h включает sl.h. У IdontknowServer нет target compile definition ENGINE_SERVER и не добавлены LevelSystem.cpp и ServerAntiCheat.cpp, хотя DedicatedServer/NetworkServer используют их реализации. Вне Windows сервер всё равно линкуется с ws2_32.lib и advapi32.lib.
 
 Подтверждено сверкой путей и списков с build.bat; CMake-сборка не выполнялась. Нужны полные target-specific source lists, include dirs, defines и платформенные библиотеки.
 

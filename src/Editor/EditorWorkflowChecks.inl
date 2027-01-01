@@ -121,6 +121,38 @@ bool Application::RunEditorWorkflowChecks(){
             ApplyScene(original);
             std::cout << "[Reimport] PASS: render and collision mesh refreshed, object settings and failed imports preserved\n";
         }
+#if defined(_WIN32)
+        {
+            auto& animation=EngineAnim::AnimationSystem::Get();
+            auto refresh=[&]{animation.Update(1.f/60,m_window.get(),m_camera.get());};
+            auto skeletonId=animation.SpawnRagdollSkeleton(m_renderer.get(),{80,1,80});
+            check(skeletonId!=0,"Ragdoll skeleton did not load");
+            auto model=[&]()->Renderer::RenderDynamicModel&{for(auto& m:m_renderer->GetDynamicModels())if(m.modelId==skeletonId)return m;throw std::runtime_error("Ragdoll skeleton missing");};
+            model().ragdollSettings.mass=82;model().ragdollSettings.friction=.8f;
+            // A scene stores an ordinary model; it has to come back as a character with its settings.
+            ApplyScene(CaptureScene());refresh();
+            skeletonId=m_renderer->GetDynamicModels().back().modelId;
+            auto character=animation.FindCharacterForModel(m_renderer.get(),skeletonId);
+            check(character&&model().vertexBuffer&&!model().streamedGeometry,"Loaded skeleton is not a deformable character");
+            check(model().ragdollSettings.mass==82&&model().ragdollSettings.boneCapsules&&std::abs(model().ragdollSettings.friction-.8f)<.001f,"Skeleton settings lost in the scene");
+            check(std::abs(character->GetHeight()-1.8f)<.05f,"Skeleton has a wrong height");
+            check(animation.SetRagdollEnabled(m_renderer.get(),skeletonId,true),"Skeleton ragdoll did not start");
+            const auto& doll=character->ragdoll;
+            check(doll.BodyCount()==22&&std::abs(doll.TotalMass()-82)<.05f,"Skeleton bones or weight are wrong");
+            check(doll.BoneMass(EngineAnim::HumanoidBone::LeftUpperLeg)>10*doll.BoneMass(EngineAnim::HumanoidBone::LeftHand),"Thigh is not heavier than the hand");
+            auto span=[&]{float low=1e9f,high=-1e9f;for(const auto& v:character->GetMesh().GetDeformedVertices()){low=(std::min)(low,v.position.y);high=(std::max)(high,v.position.y);}return std::pair(low+model().position.y,high+model().position.y);};
+            refresh();check(span().second>2.7f,"Skeleton did not start standing");
+            for(int i=0;i<300;++i){physics.SyncAllActorsFromScene(m_renderer.get());physics.SimulateStep(1.f/60,m_renderer.get());refresh();}
+            check(doll.Active(),"Scene synchronisation stopped the ragdoll");
+            const auto lying=span();
+            std::cout<<"[Ragdoll skeleton] bodies="<<doll.BodyCount()<<" mass="<<doll.TotalMass()<<" lowest="<<lying.first<<" highest="<<lying.second<<" speed="<<doll.Speed()<<'\n';
+            check(std::isfinite(lying.first)&&lying.first<lying.second&&lying.first>-.06f&&lying.second<1.f&&doll.Speed()<.3f,"Skeleton did not fall and come to rest on the floor");
+            check(animation.SetRagdollEnabled(m_renderer.get(),skeletonId,false),"Skeleton ragdoll did not stop");
+            refresh();check(span().second>2.7f,"Skeleton did not return to the standing pose");
+            ApplyScene(original);refresh();physics.SetPaused(true);
+            std::cout<<"[Ragdoll skeleton] PASS: model, weight, scene storage, fall, rest and reset\n";
+        }
+#endif
         m_renderer->SpawnCube({90,2,90});m_renderer->GetModels().back().name="Workflow door";m_renderer->GetModels().back().gameplay.door=true;
         m_renderer->SpawnCube({90,2,90});auto& trigger=m_renderer->GetModels().back();trigger.gameplay.trigger=true;trigger.gameplay.target="Workflow door";
         for(int i=0;i<10;++i)m_gameplay->Update(*m_renderer,{90,2,90},.05f,false);
@@ -174,6 +206,37 @@ bool Application::RunEditorWorkflowChecks(){
             auto& settings=rain.GetSettings();settings.enabled=false;rain.Update(1.f/60,{0,1.6f,0},{});
             settings.enabled=true;settings.intensity=1;settings.useCustomParticleCount=true;settings.particleCount=1000;
             settings.areaRadius=4;settings.areaHeight=4;settings.surface.enabled=true;settings.surface.splashesEnabled=true;
+            settings.rainPhysicsEnabled=false;
+            settings.wind.enabled=true;settings.wind.speed=50;settings.wind.direction={1,0,0};
+            const auto velocity=settings.RainVelocity(.9f);
+            check(velocity.x==0 && velocity.z==0 && velocity.y<0,"Visual rain responded to wind");
+            unsigned traces=0;
+            const std::vector<Camera::CollisionBox> all{{{-100,-100,-100},{100,100,100}}};
+            for(int i=0;i<20;++i) rain.Update(1.f/60,{0,1.6f,0},all,
+                [&](const XMFLOAT3&,const XMFLOAT3&,XMFLOAT3&,XMFLOAT3&){++traces;return true;});
+            check(traces==0 && rain.GetDebugStats().activeParticles>0 &&
+                rain.GetDebugStats().activeSplashes==0 && rain.GetDebugStats().activeRunoffs==0,
+                "Disabled rain physics still traced or emitted physical effects");
+            check(rain.GetDebugStats().currentWind.x>0,"Disabling rain physics disabled world wind");
+            settings.rainPhysicsEnabled=true;
+            const auto enabledVelocity=settings.RainVelocity(.9f);
+            check(enabledVelocity.x==0 && enabledVelocity.z==0 && enabledVelocity.y<0,
+                "Rain physics reintroduced horizontal velocity");
+            unsigned verticalHits=0;
+            bool tilted=false;
+            const EngineRain::RainSystem::SurfaceTrace groundTrace=[&](const XMFLOAT3& from,const XMFLOAT3& to,XMFLOAT3& hit,XMFLOAT3& normal) {
+                tilted |= std::abs(from.x-to.x)>1e-6f || std::abs(from.z-to.z)>1e-6f;
+                if(from.y<0 || to.y>0) return false;
+                hit={from.x,0,from.z};normal={0,1,0};++verticalHits;return true;
+            };
+            int splashPeak=0;
+            for(int i=0;i<180;++i) {
+                rain.Update(1.f/60,{0,1.6f,0},all,groundTrace);
+                splashPeak=(std::max)(splashPeak,rain.GetDebugStats().activeSplashes);
+            }
+            check(!tilted && verticalHits>0 && splashPeak>0,
+                "Strong wind tilted rain or prevented vertical collisions and splashes");
+            std::cout<<"[Rain physics] PASS: vertical rain with 50 m/s wind, collisions and splashes active, disable toggle works\n";
             for(int cycle=0;cycle<2;++cycle){
                 int peak=0;for(int i=0;i<180;++i){rain.Update(1.f/60,{0,1.6f,0},{});peak=(std::max)(peak,rain.GetDebugStats().activeSplashes);}
                 check(peak>0,"Rain impacts vanished after enable toggle");
@@ -186,13 +249,12 @@ bool Application::RunEditorWorkflowChecks(){
             settings.wind.direction={1,0,0};
             settings.wind.speed=12;
             settings.wind.gustStrength=0;
-            const std::vector<Camera::CollisionBox> wall{{{-.02f,-1,-30},{.02f,30,30}}};
+            const std::vector<Camera::CollisionBox> wall{{{-30,1.98f,-30},{30,2.02f,30}}};
             const EngineRain::RainSystem::SurfaceTrace wallTrace = [](const XMFLOAT3& from, const XMFLOAT3& to, XMFLOAT3& hit, XMFLOAT3& normal) {
-                if (from.x >= 0 || to.x < 0) return false;
-                const float fraction = -from.x / (to.x-from.x);
-                hit={0,from.y+(to.y-from.y)*fraction,from.z+(to.z-from.z)*fraction};
-                normal={-1,0,0};
-                return hit.y>=0;
+                if (from.y < 2.f || to.y > 2.f) return false;
+                hit={from.x,2.f,from.z};
+                normal={-.8660254f,.5f,0};
+                return true;
             };
             int runoffPeak=0;
             for(int i=0;i<180;++i) {

@@ -84,7 +84,7 @@ void CSMain(uint3 dtid : SV_DispatchThreadID)
         ray.TMin = 0.001;
         ray.TMax = 1000.0;
         
-        q.TraceRayInline(g_Scene, RAY_FLAG_NONE, 0xFF, ray);
+        q.TraceRayInline(g_Scene, RAY_FLAG_NONE, 0x04, ray);
         q.Proceed();
         
         if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {

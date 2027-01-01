@@ -82,14 +82,14 @@ static bool init_ps4_heap() {
 
     int32_t rc = sceKernelAllocateDirectMemory(0, direct_size, PS4_HEAP_SIZE, 0x200000, 3, &phys_offset);
     if (rc < 0) {
-        ps4_kprintf("[MyEngine Heap FATAL] sceKernelAllocateDirectMemory(256MB) failed: 0x%08x\n", rc);
+        ps4_kprintf("[Idontknow Heap FATAL] sceKernelAllocateDirectMemory(256MB) failed: 0x%08x\n", rc);
         return false;
     }
 
     void* mapped = nullptr;
     rc = sceKernelMapDirectMemory(&mapped, PS4_HEAP_SIZE, 0x33, 0, phys_offset, 0x200000);
     if (rc < 0 || !mapped) {
-        ps4_kprintf("[MyEngine Heap FATAL] sceKernelMapDirectMemory failed: 0x%08x\n", rc);
+        ps4_kprintf("[Idontknow Heap FATAL] sceKernelMapDirectMemory failed: 0x%08x\n", rc);
         return false;
     }
 
@@ -103,7 +103,7 @@ static bool init_ps4_heap() {
     s_first_block->phys_next = nullptr;
 
     s_heap_initialized = true;
-    ps4_kprintf("[MyEngine Heap] 256 MB PS4 direct memory heap mapped at %p\n", mapped);
+    ps4_kprintf("[Idontknow Heap] 256 MB PS4 direct memory heap mapped at %p\n", mapped);
     return true;
 }
 
@@ -148,7 +148,7 @@ void* malloc(size_t size) {
     }
 
     heap_release();
-    ps4_kprintf("[MyEngine Heap WARNING] Out of memory requesting %zu bytes!\n", size);
+    ps4_kprintf("[Idontknow Heap WARNING] Out of memory requesting %zu bytes!\n", size);
     return nullptr;
 }
 
@@ -539,7 +539,7 @@ const char* inet_ntop(int af, const void* src, char* dst, unsigned int size) {
 }
 
 void abort(void) {
-    ps4_klog("[MyEngine PS4 FATAL] abort() called!\n");
+    ps4_klog("[Idontknow PS4 FATAL] abort() called!\n");
     sceKernelBacktraceSelf();
     while (1) {
         #if defined(__x86_64__)
@@ -549,7 +549,7 @@ void abort(void) {
 }
 
 void exit(int status) {
-    ps4_kprintf("[MyEngine PS4] exit(%d) called\n", status);
+    ps4_kprintf("[Idontknow PS4] exit(%d) called\n", status);
     abort();
 }
 
@@ -1069,10 +1069,10 @@ int __libc_start_main(
     void (*fini_func)(void),
     void (*ldso_fini)(void))
 {
-    ps4_klog("[MyEngine PS4] __libc_start_main entered\n");
+    ps4_klog("[Idontknow PS4] __libc_start_main entered\n");
     if (init_func) init_func();
     call_init_array();
-    ps4_klog("[MyEngine PS4] .init_array execution completed\n");
+    ps4_klog("[Idontknow PS4] .init_array execution completed\n");
     int result = main_func(argc, argv, nullptr);
     if (fini_func) fini_func();
     return result;

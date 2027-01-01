@@ -1,5 +1,5 @@
 /**
- * AETHERIA / MYENGINE — CORE ENGINE & SHARED MODULES (app.js)
+ * AETHERIA / IDONTKNOW — CORE ENGINE & SHARED MODULES (app.js)
  * Features:
  * - C++ Engine Bridge (seamless two-way communication with WebView2 / C++ Host Engine)
  * - Pure Web Audio API Sound Synthesizer (for explicit "Тест звука" button)

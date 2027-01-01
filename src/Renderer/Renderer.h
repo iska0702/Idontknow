@@ -91,6 +91,9 @@ enum class UpscaleQuality {
 };
 
 #include "Renderer/Common/RenderTypes.h"
+#include "GeometryStreaming.h"
+#if defined(_WIN32)
+#endif
 
 class Renderer {
 public:
@@ -236,6 +239,11 @@ public:
 #if defined(_WIN32)
         Microsoft::WRL::ComPtr<ID3D12Resource> vertexBuffer;
         Microsoft::WRL::ComPtr<ID3D12Resource> indexBuffer;
+        std::shared_ptr<EngineRender::StreamedGeometry> streamedGeometry;
+        std::vector<uint32_t> activeGeometryPages;
+        std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> megaClasStorage;
+        Microsoft::WRL::ComPtr<ID3D12Resource> megaBlas, megaHitIndices;
+        bool megaBuildAttempted=false;
         D3D12_VERTEX_BUFFER_VIEW vertexBufferView = {};
         D3D12_INDEX_BUFFER_VIEW indexBufferView = {};
 #else
@@ -380,6 +388,16 @@ public:
     void Destroy();
 #if defined(_WIN32)
     void DrawPipelineDiagnostics(bool& visible);
+    bool IsMegaGeometryEnabled() const { return m_megaGeometryEnabled; }
+    void SetMegaGeometryEnabled(bool enabled);
+    bool IsVirtualGeometryEnabled() const { return m_virtualGeometryEnabled; }
+    float GetGeometryErrorPixels() const { return m_geometryErrorPixels; }
+    int GetGeometryBudgetMB() const { return m_geometryBudgetMB; }
+    void SetVirtualGeometrySettings(bool enabled, float errorPixels, int budgetMB) {
+        m_virtualGeometryEnabled=enabled;
+        m_geometryErrorPixels=(std::clamp)(errorPixels,.25f,8.f);
+        m_geometryBudgetMB=(std::clamp)(budgetMB,32,2048);
+    }
 #endif
     bool IsDeviceRemoved() const;
 
@@ -406,6 +424,13 @@ public:
         if (std::isfinite(moon)) m_moonIntensity = (std::clamp)(moon, 0.f, 5.f);
         if (std::isfinite(radius)) m_moonCloudRadius = (std::clamp)(radius, 5.f, 120.f);
         if (std::isfinite(distance)) m_cloudViewDistance = (std::clamp)(distance, 1.f, 60.f);
+    }
+
+    float GetMidCloudAmount() const { return m_midCloudAmount; }
+    float GetHighCloudAmount() const { return m_highCloudAmount; }
+    void SetCloudLayers(float mid, float high) {
+        if (std::isfinite(mid)) m_midCloudAmount = (std::clamp)(mid, 0.f, 1.f);
+        if (std::isfinite(high)) m_highCloudAmount = (std::clamp)(high, 0.f, 1.f);
     }
 
     bool m_dxrEnabled = true;
@@ -696,6 +721,8 @@ public:
     void SpawnDynamicRenderModel(const char* filepath, const XMFLOAT3& pos);
 #if defined(_WIN32)
     bool ReimportDynamicModel(uint32_t modelId);
+    // Takes the buffers and collision mesh of `geometry`; id, transform and settings of `model` stay.
+    void ReplaceDynamicGeometry(RenderDynamicModel& model, RenderDynamicModel&& geometry);
 #endif
     uint32_t CreateDynamicClothModel(const std::string& name, const std::vector<Renderer::Vertex>& vertices, const std::vector<uint32_t>& indices, const PBRMaterial& material);
     bool UpdateDynamicModelVertexBuffer(uint32_t modelId, const std::vector<Renderer::Vertex>& vertices);
@@ -842,7 +869,6 @@ private:
     D3D12_RESOURCE_STATES m_mboitMomentsState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
 
     void BuildBLASForGeometry(const D3D12_RAYTRACING_GEOMETRY_DESC& geomDesc, ComPtr<ID3D12Resource>& blas, ComPtr<ID3D12Resource>& scratch);
-    void GetHardwareAdapter(IDXGIFactory4* pFactory, IDXGIAdapter1** ppAdapter, bool requestHighPerformanceAdapter = false);
     
     HRESULT CreateRootSignature(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC* pDesc, ID3D12RootSignature** ppRootSignature);
     bool InitFSR2();
@@ -868,9 +894,11 @@ private:
     bool m_hasGpuFrameTiming = false;
 
     void UpdateSunFromAngles();
+    void UpdateKeyLight(float lightningFlash);
     float m_sunAzimuth;
     float m_sunElevation;
     float m_sunIntensity = 1.f, m_moonIntensity = 1.f, m_moonCloudRadius = 55.f, m_cloudViewDistance = 40.f;
+    float m_midCloudAmount = .5f, m_highCloudAmount = .45f;
 
     struct Decal {
         XMMATRIX worldMatrix;
@@ -904,6 +932,27 @@ private:
     ComPtr<ID3D12QueryHeap> m_meshQuery,m_computeQuery;
     ComPtr<ID3D12Resource> m_meshStats,m_computeStats;
     std::unordered_map<std::string,uint64_t> m_computePasses;
+    bool m_virtualGeometryEnabled = true;
+    float m_geometryErrorPixels = 1.5f;
+    int m_geometryBudgetMB = 256;
+    uint64_t m_geometryResidentBytes = 0, m_geometryUploadedBytes = 0;
+    bool m_nvapiInitialized = false, m_megaGeometryAvailable = false, m_megaGeometryEnabled = true;
+    bool m_megaGeometryShadingAvailable = false;
+    ComPtr<ID3D12Device5> m_megaNativeDevice;
+    ComPtr<ID3D12Resource> m_megaScratch;
+    uint64_t m_megaScratchAllocations=0;
+    uint32_t m_megaGeometryFullInstances=0, m_megaGeometryShadowOnlyInstances=0;
+    uint64_t m_megaGeometryBuilds = 0, m_megaGeometryClusters = 0, m_megaGeometryCacheHits = 0, m_megaGeometryResidentBytes = 0;
+    void InitializeMegaGeometry();
+    bool TryBuildMegaGeometry(RenderDynamicModel& model);
+    void RetireMegaGeometry(RenderDynamicModel& model);
+    uint32_t m_geometryActiveMeshes = 0, m_geometryActiveTriangles = 0, m_geometryReadsInFlight = 0, m_geometryActiveNodes = 0, m_geometryActiveLeaves = 0;
+    bool InitializeStreamedGeometry(RenderDynamicModel& model, const std::vector<Vertex>& vertices,
+        const std::vector<uint32_t>& indices);
+    void UpdateGeometryStreaming(const XMFLOAT3& eye);
+    bool UploadGeometryPage(EngineRender::GeometryPage& page, uint64_t& budget);
+    void ActivateGeometryPage(RenderDynamicModel& model, uint32_t level);
+    bool ActivateGeometryCut(RenderDynamicModel& model, const std::vector<uint32_t>& cut);
     bool m_buildDepthPyramid=false,m_cullingProbeOutside=false;
     uint64_t m_depthPyramidDispatches=0;
     void BuildDepthPyramid();
@@ -1052,6 +1101,12 @@ private:
     ComPtr<ID3D12Resource> m_indexBuffer;
     D3D12_INDEX_BUFFER_VIEW m_indexBufferView;
     ComPtr<ID3D12Resource> m_constantBuffer;
+    UINT64 m_sceneCbBytes = 32ull * 1024 * 1024;
+    UINT m_sceneCbRequired = 0; // Slots the last frame needed
+    void EnsureSceneConstantCapacity();
+    std::vector<UINT> m_freeSrvIndices;
+    std::unordered_map<const Texture*, UINT> m_textureLastUse;
+    void ReleaseUnusedTextures();
     ComPtr<ID3D12DescriptorHeap> m_mainDescHeap;
     UINT m_cbvSrvDescriptorSize;
     UINT m_nextSrvIndex;
@@ -1072,6 +1127,10 @@ private:
     ComPtr<ID3D12RootSignature> m_cloudGatherRootSignature;
     ComPtr<ID3D12PipelineState> m_cloudGatherPipelineState;
     ComPtr<ID3D12RootSignature> m_cloudResolveRootSignature;
+    ComPtr<ID3D12Resource> m_cloudNoiseTexture;
+    ComPtr<ID3D12Resource> m_cloudNoiseUpload;
+    bool CreateCloudNoiseTexture(const std::vector<std::vector<uint8_t>>& mips);
+    D3D12_GPU_DESCRIPTOR_HANDLE CloudNoiseTable() const;
     ComPtr<ID3D12PipelineState> m_cloudResolvePipelineState;
     ComPtr<ID3D12Resource> m_cloudConstantBuffer;
     UINT8* m_pCloudCbvDataBegin = nullptr;
@@ -1146,7 +1205,9 @@ private:
         XMFLOAT3 lightDir;
         float cloudDensity;
         XMFLOAT4 celestial;
-        float padding[36];
+        XMFLOAT4 upperLayers; // altocumulus amount, cirrus amount
+        XMFLOAT4 sunDiskColor;
+        float padding[28];
     };
     struct MaterialData {
         UINT albedoIndex;
@@ -1171,7 +1232,6 @@ private:
     ComPtr<ID3D12Resource> m_rtMaterialBuffer;
     void* m_pRtMaterialDataBegin = nullptr;
 
-    static void AssignMeshletRange(UINT startIdx, UINT indexCount, const std::vector<Meshlet>& meshlets, UINT& outStart, UINT& outCount);
 
     void CreateBLAS();
     void CreateTLAS();

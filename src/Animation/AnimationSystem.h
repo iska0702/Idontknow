@@ -24,6 +24,8 @@ public:
 
     void ImportCharacterDialog(Renderer* renderer);
     std::shared_ptr<CharacterAsset> ImportCharacter(const std::string& fbxPath, Renderer* renderer);
+    // Adds the built-in test skeleton (Content/Characters/RagdollSkeleton). Returns its model id, 0 on failure.
+    uint32_t SpawnRagdollSkeleton(Renderer* renderer, const DirectX::XMFLOAT3& position);
 
     const std::vector<std::shared_ptr<CharacterAsset>>& GetCharacters() const { return m_characters; }
     std::vector<std::shared_ptr<CharacterAsset>>& GetCharacters() { return m_characters; }
@@ -49,6 +51,7 @@ public:
     void DrawUI(Renderer*, Camera*) {}
     std::shared_ptr<CharacterAsset> FindCharacterForModel(Renderer*,uint32_t) const{return nullptr;}
     bool DrawRagdollInspector(Renderer*,uint32_t){return false;}
+    uint32_t SpawnRagdollSkeleton(Renderer*, const DirectX::XMFLOAT3&) { return 0; }
 
     void ImportCharacterDialog(Renderer*) {}
     std::shared_ptr<CharacterAsset> ImportCharacter(const std::string&, Renderer*) { return nullptr; }
@@ -76,6 +79,10 @@ private:
     int m_selectedCharIndex = -1;
     int m_selectedBoneIndex = -1;
 
+    std::vector<uint32_t> m_plainModels; // Models checked and found to have no skin
+
+    void ResolveCharacterModels(Renderer* renderer) const;
+    void AttachSceneCharacters(Renderer* renderer);
     void DrawCharacterHierarchy(std::shared_ptr<CharacterAsset> character);
     void DrawBoneTree(const OzzSkeleton& skeleton, int boneIdx);
     void DrawAnimationInspector(std::shared_ptr<CharacterAsset> character);

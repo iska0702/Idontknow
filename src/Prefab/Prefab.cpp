@@ -65,7 +65,7 @@ void Prefab::WriteNode(std::ostream& os, const PrefabNodeData& node, int indent)
 
 std::string Prefab::SerializeToString() const {
     std::ostringstream os;
-    os << "# MyEngine Prefab Archetype Definition\n";
+    os << "# Idontknow Prefab Archetype Definition\n";
     os << "[PREFAB]\n";
     os << "name = " << m_name << "\n";
     os << "guid = " << m_guid << "\n";

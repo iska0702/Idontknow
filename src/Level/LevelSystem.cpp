@@ -296,8 +296,7 @@ std::filesystem::path LevelSystem::GetProjectRootDir() {
     std::vector<fs::path> candidates = {
         exeDir.parent_path(),
         exeDir,
-        fs::current_path(),
-        "d:/MyEngine"
+        fs::current_path()
     };
 
     for (const auto& c : candidates) {
@@ -453,8 +452,10 @@ void LevelSystem::ApplyLevelToScene(Renderer* renderer, Camera* camera) {
 
         for (const auto& e : m_currentLevel.entities) {
             if (!e.filepath.empty()) {
+                const size_t modelsBefore = dynModels.size();
                 renderer->SpawnDynamicRenderModel(e.filepath.c_str(), e.position);
-                if (!dynModels.empty()) {
+                // A missing or damaged file adds nothing; keep the previous model untouched.
+                if (dynModels.size() > modelsBefore) {
                     auto& dm = dynModels.back();
                     dm.name = e.name;
                     dm.rotation = e.rotation;
@@ -969,7 +970,7 @@ bool LevelSystem::ExportWorldPak(const std::string& pakFilename,
 
     std::vector<fs::path> resolvedDestinations;
     if (destinationFolders.empty()) {
-        resolvedDestinations.push_back(mapsDir); // D:\MyEngine\ServerMaps
+        resolvedDestinations.push_back(mapsDir); // <project root>/ServerMaps
         fs::path serverBuild = GetProjectRootDir() / "ServerBuild";
         if (fs::exists(serverBuild, ec)) resolvedDestinations.push_back(serverBuild);
         fs::path serverBuildLinux = GetProjectRootDir() / "ServerBuild_Linux";
@@ -993,6 +994,7 @@ bool LevelSystem::ExportWorldPak(const std::string& pakFilename,
     }
 
     int successCount = 0;
+    fs::path exportedPath;
     for (const auto& dir : resolvedDestinations) {
         if (!fs::exists(dir, ec)) {
             fs::create_directories(dir, ec);
@@ -1006,13 +1008,14 @@ bool LevelSystem::ExportWorldPak(const std::string& pakFilename,
             successCount++;
             std::cout << "[LevelSystem] Exported " << finalName << " to: " << outPath.string()
                       << " (" << pakBuffer.size() << " bytes)\n";
+            if (exportedPath.empty()) exportedPath = outPath;
         } else {
             std::cerr << "[LevelSystem] Warning: Failed to write " << finalName << " to: " << outPath.string() << std::endl;
         }
     }
 
     if (successCount > 0) {
-        m_statusMessage = "Exported " + finalName + " -> D:/MyEngine/ServerMaps/" + finalName;
+        m_statusMessage = "Exported " + finalName + " -> " + EngineProject::Utf8(exportedPath);
         m_statusIsError = false;
         m_statusTimer = 5.0f;
         return true;
@@ -1028,11 +1031,11 @@ bool LevelSystem::ExportLevelFileToWorldPak(const std::string& levelFilePath, co
     namespace fs = std::filesystem;
     std::error_code ec;
 
-    fs::path inPath(levelFilePath);
+    fs::path inPath = LevelPath(levelFilePath);
     if (!fs::exists(inPath, ec) || !fs::is_regular_file(inPath, ec)) {
         bool inPak = false;
         std::string resolved = ResolveLevelPath(levelFilePath, inPak);
-        inPath = fs::path(resolved);
+        inPath = LevelPath(resolved);
         if (!fs::exists(inPath, ec) || !fs::is_regular_file(inPath, ec)) {
             std::cerr << "[LevelSystem] Level file not found for export: " << levelFilePath << std::endl;
             m_statusMessage = "Error: Level file not found: " + levelFilePath;
@@ -1496,7 +1499,8 @@ void LevelSystem::DrawUI(Renderer* renderer, Camera* camera) {
         ImGui::TextColored(ImVec4(0.2f, 0.85f, 1.0f, 1.0f), "Build Server World Archive (.pak):");
         ImGui::InputText("PAK Filename", m_serverPakFilenameBuffer, sizeof(m_serverPakFilenameBuffer));
 
-        ImGui::TextColored(ImVec4(0.3f, 0.9f, 0.4f, 1.0f), "Target Directory: D:/MyEngine/ServerMaps/");
+        ImGui::TextColored(ImVec4(0.3f, 0.9f, 0.4f, 1.0f), "Target Directory: %s",
+                           EngineProject::Utf8(GetServerMapsDirectory()).c_str());
 
         ImGui::Spacing();
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.15f, 0.55f, 0.25f, 1.0f));

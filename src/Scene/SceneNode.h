@@ -104,8 +104,15 @@ public:
     AudioEmitterComponent() = default;
 
     const char* GetTypeName() const override { return "AudioEmitterComponent"; }
+    void OnDetach() override;
     void Update(float dt) override;
     void DrawUI() override;
+
+private:
+    void Stop();
+
+    bool m_started = false;   // Start was attempted; do not retry a missing file every frame
+    float m_appliedVolume = 1.0f;
 };
 
 // Scene Graph Node (Hierarchical Transform & Component Container)

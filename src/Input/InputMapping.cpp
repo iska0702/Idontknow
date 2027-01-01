@@ -398,7 +398,7 @@ bool InputMapping::SaveToFile(const std::string& filepath) {
     std::ofstream file(path);
     if (!file.is_open()) return false;
 
-    file << "# MyEngine Input Mapping Configuration\n";
+    file << "# Idontknow Input Mapping Configuration\n";
     file << "[Settings]\n";
     file << "mouse_sensitivity = " << m_mouseSensitivity << "\n";
     file << "gamepad_sensitivity = " << m_gamepadSensitivity << "\n";

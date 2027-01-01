@@ -86,7 +86,7 @@ $manifestRecord = [PSCustomObject]@{
 }
 
 # 5b. Construct & Embed Signed Cryptographic License Container (240 bytes)
-$licMagic = [System.Text.Encoding]::ASCII.GetBytes("MYENG_LIC_V1`0`0`0`0")
+$licMagic = [System.Text.Encoding]::ASCII.GetBytes("IDKNW_LIC_V1`0`0`0`0")
 $payloadBytes = New-Object byte[] 188
 $payloadStream = New-Object System.IO.MemoryStream(,$payloadBytes)
 $pw = New-Object System.IO.BinaryWriter($payloadStream)

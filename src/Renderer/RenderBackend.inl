@@ -38,10 +38,10 @@ void Renderer::InitializeBackendQueries(){
 void Renderer::DrawGeometry(UINT groups,UINT indices){
     if(!indices)return;
     if(!m_meshShadersAvailable){m_commandList->DrawInstanced(indices,1,0,0);++m_vertexDraws;return;}
-    if(!groups||groups>65535){if(groups>65535)LOG("Mesh dispatch rejected: group limit exceeded");return;}
+    if(!groups)return;
     bool sample=m_meshDispatches==0&&m_meshQuery&&m_meshStats;
     if(sample)m_commandList->BeginQuery(m_meshQuery.Get(),D3D12_QUERY_TYPE_PIPELINE_STATISTICS1,0);
-    m_commandList->DispatchMesh(groups,1,1);++m_meshDispatches;
+    m_commandList->DispatchMesh((std::min)(groups,65535u),(groups-1)/65535u+1,1);++m_meshDispatches;
     if(sample){m_commandList->EndQuery(m_meshQuery.Get(),D3D12_QUERY_TYPE_PIPELINE_STATISTICS1,0);m_commandList->ResolveQueryData(m_meshQuery.Get(),D3D12_QUERY_TYPE_PIPELINE_STATISTICS1,0,1,m_meshStats.Get(),0);}
 }
 void Renderer::DispatchCompute(const char* pass,ID3D12GraphicsCommandList* list,UINT x,UINT y,UINT z){
@@ -53,6 +53,9 @@ void Renderer::DispatchCompute(const char* pass,ID3D12GraphicsCommandList* list,
     if(sample){list->EndQuery(m_computeQuery.Get(),D3D12_QUERY_TYPE_PIPELINE_STATISTICS,0);list->ResolveQueryData(m_computeQuery.Get(),D3D12_QUERY_TYPE_PIPELINE_STATISTICS,0,1,m_computeStats.Get(),0);}
 }
 void Renderer::ReportBackendStatistics(){
+    LOG("Virtual geometry: meshes="<<m_geometryActiveMeshes<<" triangles="<<m_geometryActiveTriangles
+        <<" nodes="<<m_geometryActiveNodes<<" leaves="<<m_geometryActiveLeaves<<" residentBytes="<<m_geometryResidentBytes<<" uploadedBytes="<<m_geometryUploadedBytes);
+    LOG("RTX Mega Geometry: supported="<<m_megaGeometryAvailable<<" shading="<<m_megaGeometryShadingAvailable<<" fullInstances="<<m_megaGeometryFullInstances<<" shadowOnlyInstances="<<m_megaGeometryShadowOnlyInstances<<" builds="<<m_megaGeometryBuilds<<" clusters="<<m_megaGeometryClusters<<" reused="<<m_megaGeometryCacheHits);
     LOG("Render backend: mesh="<<m_meshShadersAvailable<<" dxr="<<m_dxrAvailable<<" meshDispatches="<<m_meshDispatches<<" vertexDraws="<<m_vertexDraws<<" computeDispatches="<<m_computeDispatches);
     if(m_meshDispatches&&m_meshStats){
         D3D12_QUERY_DATA_PIPELINE_STATISTICS1* data=nullptr;D3D12_RANGE range{0,sizeof(*data)};
@@ -74,6 +77,25 @@ void Renderer::DrawPipelineDiagnostics(bool& visible){
     if(!visible)return;
     if(ImGui::Begin("Render Pipeline State",&visible)){
         ImGui::Text("Geometry: %s",m_meshShadersAvailable?"Amplification + Mesh Shaders":"Vertex shader fallback");
+        ImGui::Text("Spatial geometry clusters: %u (static)",m_meshletCount);
+        ImGui::TextDisabled("64 shared vertices / up to 126 triangles per cluster");
+        if(ImGui::CollapsingHeader("Virtualized Geometry",ImGuiTreeNodeFlags_DefaultOpen)){
+            ImGui::Checkbox("Automatic geometry LOD",&m_virtualGeometryEnabled);
+            ImGui::SliderFloat("Maximum projected error (px)",&m_geometryErrorPixels,.25f,8.f,"%.2f");
+            ImGui::SliderInt("Geometry cache target (MB)",&m_geometryBudgetMB,32,2048);
+            ImGui::Text("Streamed meshes: %u | Active hierarchy nodes: %u | Rendered triangles: %u",m_geometryActiveMeshes,m_geometryActiveNodes,m_geometryActiveTriangles);
+            ImGui::Text("Finest-detail nodes: %u / %u",m_geometryActiveLeaves,m_geometryActiveNodes);
+            ImGui::Text("Resident: %.2f MB | Uploaded this frame: %.2f MB",
+                double(m_geometryResidentBytes)/1048576.,double(m_geometryUploadedBytes)/1048576.);
+            ImGui::Text("Background geometry reads: %u",m_geometryReadsInFlight);
+        }
+        ImGui::Text("RTX Mega Geometry: %s",m_megaGeometryAvailable?(m_megaGeometryShadingAvailable?"Cluster shading and shadows available":"Cluster shadows available"):"Unavailable on this device");
+        bool megaEnabled=m_megaGeometryEnabled;
+        if(m_megaGeometryAvailable && ImGui::Checkbox("RTX Mega Geometry",&megaEnabled)) SetMegaGeometryEnabled(megaEnabled);
+        ImGui::Text("Full DXR instances: %u | Shadow-only: %u",m_megaGeometryFullInstances,m_megaGeometryShadowOnlyInstances);
+        ImGui::Text("Cluster BLAS builds: %llu | CLAS built: %llu",m_megaGeometryBuilds,m_megaGeometryClusters);
+        ImGui::Text("Build scratch: %.2f MB | Allocations: %llu",m_megaScratch?double(m_megaScratch->GetDesc().Width)/1048576.:0.,m_megaScratchAllocations);
+        ImGui::Text("Reused CLAS: %llu | CLAS cache: %.2f MB",m_megaGeometryCacheHits,double(m_megaGeometryResidentBytes)/1048576.);
         ImGui::Text("DXR capability: %s",m_dxrAvailable?"available":"unavailable (raster rendering)");
         ImGui::Text("Mesh dispatches: %llu; vertex draws: %llu",m_meshDispatches,m_vertexDraws);
         ImGui::Text("Compute dispatches: %llu",m_computeDispatches);

@@ -101,6 +101,13 @@ int RunRegression() {
     Require(adjustedShape!=nullptr,"configured collider");
     const PxGeometryHolder g(adjustedShape->getGeometry());
     Require(std::abs(g.box().halfExtents.x-6)<.001f && std::abs(adjustedShape->getLocalPose().p.y-3.75f)<.001f,"collider size or offset ignored");
+    EnginePhysics::CollisionMeshData floorMesh;
+    floorMesh.vertices = {{-.5f,0,-.5f},{-.5f,0,.5f},{.5f,0,.5f},{.5f,0,-.5f}};
+    auto* floorShape=EnginePhysics::AttachCollider(*physics,*adjusted,*material,1,floorMesh,PxVec3(20,1,200));
+    Require(floorShape!=nullptr && floorShape->getGeometry().getType()==PxGeometryType::eBOX,"flat floor became a sphere collider");
+    const PxGeometryHolder flat(floorShape->getGeometry());
+    Require(std::abs(flat.box().halfExtents.x-10)<.001f && std::abs(flat.box().halfExtents.z-100)<.001f &&
+            std::abs(floorShape->getLocalPose().p.y+flat.box().halfExtents.y)<.001f,"flat floor collider does not match its surface");
     adjusted->release();
     Require(EngineRain::RainVolumeOpacity(0,0,0,0,26) == 1.0f, "rain center faded");
     Require(EngineRain::RainVolumeOpacity(26,0,0,0,26) == 0.0f, "rain volume edge visible");

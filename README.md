@@ -2,13 +2,13 @@
 
 **An experimental C++ game engine and editor built around DirectX 12.**
 
-Idontknow Engine (repository: `MyEngine`) is a Windows-first engine project focused on real-time rendering, editor tooling, project packaging, and experimentation with modern graphics technologies. It includes a native editor, a project workflow, rendering and shader systems, diagnostics, and integrations with third-party graphics and platform SDKs.
+Idontknow Engine (repository: `Idontknow`) is a Windows-first engine project focused on real-time rendering, editor tooling, project packaging, and experimentation with modern graphics technologies. It includes a native editor, a project workflow, rendering and shader systems, diagnostics, and integrations with third-party graphics and platform SDKs.
 
 The Windows build requires Visual Studio with C++ tools, a Windows SDK, and the third-party SDKs expected by `build.bat` under `ThirdParty`. The repository keeps `ThirdParty/Libraries/EngineDependencies` and `ThirdParty/Libraries/miniz`; the other SDKs, their binaries, and local build tools are not included and must be installed separately. Paths to Visual Studio and the Windows SDK in `build.bat` may need to be adjusted for your machine.
 
 > **Project status:** Experimental and actively evolving. Not every subsystem is production-ready, every optional SDK is available on every GPU, or every platform build is self-contained. See the documentation and build scripts for feature-specific requirements.
 
-Repository: https://github.com/iska0702/MyEngine
+Repository: https://github.com/iska0702/Idontknow
 
 ## Contents
 
@@ -49,6 +49,7 @@ The renderer is based on **Direct3D 12** and HLSL shaders. Documented areas of w
 - Raster rendering with a capability-based fallback when mesh shaders are unavailable.
 - Optional DirectX Raytracing (DXR) paths for features that require supported ray-tracing hardware.
 - Mesh-shader rendering and meshlet visibility culling.
+- Virtualized geometry: automatic cluster level of detail with background streaming, and optional RTX Mega Geometry for DXR.
 - Compute-shader passes and explicit Direct3D 12 resource transitions.
 - Lighting, shadows, fog, temporal anti-aliasing, and rendering experiments such as screen-space/global-illumination helpers.
 - Pipeline State Object (PSO) tracking and a pipeline-state library for supported engine-owned pipelines.
@@ -167,8 +168,8 @@ editor retention. Availability and driver detail are displayed in Graphics Setti
 Clone the repository and its submodules:
 
 ```powershell
-git clone --recurse-submodules https://github.com/iska0702/MyEngine.git
-cd MyEngine
+git clone --recurse-submodules https://github.com/iska0702/Idontknow.git
+cd Idontknow
 ```
 
 The current repository documentation specifies the included test project's content as the content source for a standalone editor build:
@@ -259,7 +260,7 @@ Some documents describe design goals, prototypes, or tests performed on a specif
 
 ## Third-party dependencies
 
-MyEngine uses third-party libraries and SDKs. Some are present in the repository; others must be obtained separately and may have their own license terms, redistribution requirements, and platform restrictions.
+Idontknow uses third-party libraries and SDKs. Some are present in the repository; others must be obtained separately and may have their own license terms, redistribution requirements, and platform restrictions.
 
 Before distributing the engine or a game made with it:
 

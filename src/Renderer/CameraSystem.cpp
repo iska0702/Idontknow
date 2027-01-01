@@ -4,7 +4,7 @@
 #include <algorithm>
 #include <string>
 
-#ifndef ENGINE_RELEASE
+#if !defined(ENGINE_RELEASE) && !defined(ENGINE_TEST_HEADLESS)
 #include "imgui.h"
 #endif
 
@@ -81,8 +81,8 @@ CameraProfile& CameraSystem::CreateCamera(const std::string& name, CameraMode mo
 
 CameraProfile& CameraSystem::CreateCameraFromView(Camera* currentCamera, Renderer* renderer, const std::string& name) {
     XMFLOAT3 pos = currentCamera ? currentCamera->GetPosition() : XMFLOAT3(0.0f, 1.6f, 0.0f);
-    float pitch = currentCamera ? currentCamera->GetPitch() : 0.0f;
-    float yaw = currentCamera ? currentCamera->GetYaw() : 0.0f;
+    float pitch = currentCamera ? XMConvertToDegrees(currentCamera->GetPitch()) : 0.0f;
+    float yaw = currentCamera ? XMConvertToDegrees(currentCamera->GetYaw()) : 0.0f;
     float fov = renderer ? renderer->GetFOV() : 75.0f;
     CameraMode mode = (currentCamera && currentCamera->IsFreecamMode()) ? CameraMode::Freecam : CameraMode::FPSPlayer;
 
@@ -214,8 +214,9 @@ void CameraSystem::SyncToCamera(Camera* targetCam, size_t index, Renderer* rende
     if (!targetCam || index >= m_cameras.size()) return;
     const auto& p = m_cameras[index];
     targetCam->SetPosition(p.position);
-    targetCam->SetYaw(p.yaw);
-    targetCam->SetPitch(p.pitch);
+    // Profiles store degrees; the engine camera uses radians.
+    targetCam->SetYaw(XMConvertToRadians(p.yaw));
+    targetCam->SetPitch(XMConvertToRadians(p.pitch));
     if (renderer) {
         renderer->SetFOV(p.fov);
     }
@@ -225,8 +226,8 @@ void CameraSystem::SyncFromCamera(const Camera* targetCam, size_t index, Rendere
     if (!targetCam || index >= m_cameras.size()) return;
     auto& p = m_cameras[index];
     p.position = targetCam->GetPosition();
-    p.yaw = targetCam->GetYaw();
-    p.pitch = targetCam->GetPitch();
+    p.yaw = XMConvertToDegrees(targetCam->GetYaw());
+    p.pitch = XMConvertToDegrees(targetCam->GetPitch());
     if (renderer) {
         p.fov = renderer->GetFOV();
     }
@@ -271,13 +272,14 @@ void CameraSystem::Update(float dt, Camera* activeCamera, Renderer* renderer) {
     // 2. Synchronization with the active underlying engine Camera
     auto& activeProfile = m_cameras[m_activeCameraIndex];
     if (activeProfile.mode == CameraMode::FPSPlayer || activeProfile.mode == CameraMode::Freecam) {
-        SyncFromCamera(activeCamera, m_activeCameraIndex, renderer);
+        // A detached (editor) viewport must not move the game camera.
+        if (!activeCamera->IsFreecamMode()) SyncFromCamera(activeCamera, m_activeCameraIndex, renderer);
     } else {
         SyncToCamera(activeCamera, m_activeCameraIndex, renderer);
     }
 }
 
-#ifndef ENGINE_RELEASE
+#if !defined(ENGINE_RELEASE) && !defined(ENGINE_TEST_HEADLESS)
 
 void CameraSystem::DrawRadarWidget(CameraProfile& cam) {
     ImGui::TextColored(ImVec4(0.4f, 0.8f, 1.0f, 1.0f), "Orientation & FOV Radar (Top-Down)");
@@ -393,8 +395,8 @@ void CameraSystem::DrawIndividualCameraWindow(size_t index, Renderer* renderer, 
     if (ImGui::Button("Snap to Current View")) {
         if (activeCamera) {
             cam.position = activeCamera->GetPosition();
-            cam.pitch = activeCamera->GetPitch();
-            cam.yaw = activeCamera->GetYaw();
+            cam.pitch = XMConvertToDegrees(activeCamera->GetPitch());
+            cam.yaw = XMConvertToDegrees(activeCamera->GetYaw());
             if (renderer) cam.fov = renderer->GetFOV();
         }
     }
@@ -402,8 +404,8 @@ void CameraSystem::DrawIndividualCameraWindow(size_t index, Renderer* renderer, 
     if (ImGui::Button("Teleport View to Camera")) {
         if (activeCamera) {
             activeCamera->SetPosition(cam.position);
-            activeCamera->SetPitch(cam.pitch);
-            activeCamera->SetYaw(cam.yaw);
+            activeCamera->SetPitch(XMConvertToRadians(cam.pitch));
+            activeCamera->SetYaw(XMConvertToRadians(cam.yaw));
             if (renderer) renderer->SetFOV(cam.fov);
         }
     }
@@ -444,11 +446,11 @@ void CameraSystem::DrawIndividualCameraWindow(size_t index, Renderer* renderer, 
         }
 
         if (ImGui::DragFloat("Pitch", &cam.pitch, 0.5f, -89.0f, 89.0f, "%.1f deg")) {
-            if (isActive && activeCamera) activeCamera->SetPitch(cam.pitch);
+            if (isActive && activeCamera) activeCamera->SetPitch(XMConvertToRadians(cam.pitch));
         }
 
         if (ImGui::DragFloat("Yaw", &cam.yaw, 0.5f, -360.0f, 360.0f, "%.1f deg")) {
-            if (isActive && activeCamera) activeCamera->SetYaw(cam.yaw);
+            if (isActive && activeCamera) activeCamera->SetYaw(XMConvertToRadians(cam.yaw));
         }
 
         ImGui::DragFloat("Roll", &cam.roll, 0.5f, -180.0f, 180.0f, "%.1f deg");

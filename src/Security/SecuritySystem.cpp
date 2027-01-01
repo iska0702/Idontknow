@@ -347,6 +347,27 @@ bool SecuritySystem::CheckHardwareBreakpoints(SecurityReport& report) {
     return !detected;
 }
 
+// A web page, chat or document may simply mention one of these tools in its title.
+static bool IsOrdinaryWindowOwner(HWND hwnd) {
+    DWORD processId = 0;
+    GetWindowThreadProcessId(hwnd, &processId);
+    if (processId == GetCurrentProcessId()) return true;
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, processId);
+    if (!process) return false;
+    wchar_t path[1024] = {};
+    DWORD length = static_cast<DWORD>(std::size(path));
+    const bool known = QueryFullProcessImageNameW(process, 0, path, &length) != FALSE;
+    CloseHandle(process);
+    if (!known) return false;
+    static const std::unordered_set<std::wstring> ordinary = {
+        L"chrome.exe", L"msedge.exe", L"firefox.exe", L"opera.exe", L"brave.exe", L"vivaldi.exe", L"browser.exe",
+        L"iexplore.exe", L"explorer.exe", L"applicationframehost.exe", L"steam.exe", L"steamwebhelper.exe",
+        L"discord.exe", L"telegram.exe", L"whatsapp.exe", L"slack.exe", L"ms-teams.exe", L"obs64.exe", L"vlc.exe",
+        L"notepad.exe", L"winword.exe", L"excel.exe", L"powerpnt.exe", L"acrobat.exe", L"acrord32.exe"
+    };
+    return ordinary.count(ToLowerW(PathFindFileNameW(path))) != 0;
+}
+
 struct EnumWindowsContext {
     std::vector<std::string>* pViolations;
     bool detected;
@@ -366,7 +387,7 @@ static BOOL CALLBACK EnumWindowsProc(HWND hwnd, LPARAM lParam) {
         };
 
         for (const char* pattern : s_blacklistedTitles) {
-            if (lowTitle.find(pattern) != std::string::npos) {
+            if (lowTitle.find(pattern) != std::string::npos && !IsOrdinaryWindowOwner(hwnd)) {
                 ctx->pViolations->push_back("Blacklisted Reverse Engineering Tool Window Active: \"" + std::string(title) + "\"");
                 ctx->detected = true;
                 break;
@@ -1173,6 +1194,24 @@ bool SecuritySystem::CheckHardwareLicense(SecurityReport& report) {
     return true;
 }
 
+#ifdef ENGINE_RELEASE
+// Tell the player why the game closes. The notice closes by itself so that it
+// cannot be used to keep a tampered process running.
+static void ShowExitNotice(const std::string& description) {
+    using MessageBoxTimeoutFn = int (WINAPI*)(HWND, LPCWSTR, LPCWSTR, UINT, WORD, DWORD);
+    HMODULE user = GetModuleHandleW(L"user32.dll");
+    auto show = user ? reinterpret_cast<MessageBoxTimeoutFn>(GetProcAddress(user, "MessageBoxTimeoutW")) : nullptr;
+    if (!show) return;
+    const std::string text = "The game will close because its protection reported a problem:\n\n" + description +
+        "\n\nClose the listed program and start the game again.";
+    const int length = MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, nullptr, 0);
+    if (length <= 0) return;
+    std::wstring wide(static_cast<size_t>(length), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, wide.data(), length);
+    show(nullptr, wide.c_str(), L"Game protection", MB_OK | MB_ICONSTOP | MB_TOPMOST | MB_SETFOREGROUND, 0, 8000);
+}
+#endif
+
 void SecuritySystem::HandleViolation(SecurityViolationType type, const std::string& description) {
     AppendSecurityLog("[Security Violation] " + description);
 #ifndef ENGINE_RELEASE
@@ -1188,8 +1227,11 @@ void SecuritySystem::HandleViolation(SecurityViolationType type, const std::stri
     if (callback) callback(type, description);
 
 #ifdef ENGINE_RELEASE
-    // Silent termination in release on active tampering without deadlock
-    if (!m_collectingBootReport.load()) ExitProcess(0xC0000005);
+    // The boot report shows its own message; at runtime explain the exit briefly.
+    if (!m_collectingBootReport.load()) {
+        ShowExitNotice(description);
+        ExitProcess(0xC0000005);
+    }
 #endif
 }
 

@@ -31,7 +31,7 @@ Project/
 ## Командная строка
 
 ```powershell
-./EditorBuild/Idontknow.exe --build-project "D:/MyEngine/Projects/Test/Test.idkp"
+./EditorBuild/Idontknow.exe --build-project "$PWD/Projects/Test/Test.idkp"
 ./EditorBuild/Idontknow.exe --build-project "D:/Projects/Game/Game.idkp" --build-platform standalone
 ```
 

@@ -16,7 +16,7 @@ try{$writer.Write($iv);$writer.Write($knownKey);$writer.Write([uint32]$plain.Len
 $payload=[Text.Encoding]::UTF8.GetBytes("===SCENE_START===`nMODEL LegacyFixture`n===SCENE_END===`n===IMGUI_START===`nlegacy`n===IMGUI_END===`n")
 $memory=[IO.MemoryStream]::new();$compress=[IO.Compression.DeflateStream]::new($memory,[IO.Compression.CompressionLevel]::Optimal,$true)
 $compress.Write($payload,0,$payload.Length);$compress.Dispose();$compressed=$memory.ToArray();$memory.Dispose()
-$cbc=[Security.Cryptography.Aes]::Create();$cbc.Key=[Text.Encoding]::ASCII.GetBytes('MyEngineAES256SecurePack2026!@#$');$cbc.GenerateIV()
+$cbc=[Security.Cryptography.Aes]::Create();$cbc.Key=[Text.Encoding]::ASCII.GetBytes('IdontknowAES256SecurePack2026!@#');$cbc.GenerateIV()
 $encrypt=$cbc.CreateEncryptor();$legacy=$encrypt.TransformFinalBlock($compressed,0,$compressed.Length);$encrypt.Dispose()
 $writer=[IO.BinaryWriter]::new([IO.File]::Create("$Directory/Saved/Legacy.save"))
 try{$writer.Write([uint32]0x45564153);$writer.Write([uint32]1);$writer.Write($cbc.IV);$writer.Write([uint32]$payload.Length);$writer.Write([uint32]$compressed.Length);$writer.Write([uint32]$legacy.Length);$writer.Write($legacy)}finally{$writer.Dispose();$cbc.Dispose()}

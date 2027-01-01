@@ -53,6 +53,8 @@ cbuffer SceneConstantBuffer : register(b0)
     float4 SpotShadowIndices;
     row_major float4x4 PointShadowViewProj[12];
     float4 PointShadowParams;
+    float4 KeyLightDir;   // sun by day, moon at night; casts the directional shadows
+    float4 KeyLightColor; // a: moonlight
 };
 
 Texture2D    g_Textures[1000] : register(t0, space0);
@@ -84,6 +86,8 @@ struct Meshlet {
     uint ParentID;        // Index of parent cluster in DAG
     float3 ConeNormal;    // Average normal vector
     float ConeCutoff;     // cos(threshold_angle)
+    uint LocalVertices[64];
+    uint PackedTriangles[126];
 };
 StructuredBuffer<Meshlet> g_Meshlets : register(t2, space1);
 Texture2D<float> g_HiZ : register(t3, space1);
@@ -135,13 +139,13 @@ bool VisibleMeshlet(Meshlet m){
 [NumThreads(32, 1, 1)]
 void ASMain(
     uint gtc : SV_GroupThreadID,
-    uint gid : SV_GroupID,
-    uint dtid : SV_DispatchThreadID
+    uint3 gid : SV_GroupID
 )
 {
     if (gtc == 0) s_Count = 0;
     GroupMemoryBarrierWithGroupSync();
 
+    uint dtid = (gid.y * 65535u + gid.x) * 32u + gtc;
     uint meshletIndex = meshletStart + dtid;
     if (dtid < meshletCount)
     {
@@ -172,55 +176,35 @@ void MSMain(
     uint meshletIndex = p.MeshletIndices[gid];
     Meshlet m = g_Meshlets[meshletIndex];
 
-    uint triCount = min(m.PrimitiveCount, 42u);
-    uint vertCount = triCount * 3;
-
+    uint triCount = min(m.PrimitiveCount, 126u);
+    uint vertCount = min(m.VertexCount, 64u);
     SetMeshOutputCounts(vertCount, triCount);
 
-    if (gtc < triCount)
-    {
-        uint startIdx = m.PrimitiveOffset + gtc * 3;
-        
-        uint i0 = g_Indices.Load((startIdx + 0) * 4);
-        uint i1 = g_Indices.Load((startIdx + 1) * 4);
-        uint i2 = g_Indices.Load((startIdx + 2) * 4);
-
-        uint outV0 = gtc * 3 + 0;
-        uint outV1 = gtc * 3 + 1;
-        uint outV2 = gtc * 3 + 2;
-
-        tris[gtc] = uint3(outV0, outV1, outV2);
-
-        uint vIndices[3] = { i0, i1, i2 };
-        uint outIndices[3] = { outV0, outV1, outV2 };
-
-        [unroll]
-        for (uint i = 0; i < 3; i++)
-        {
-            Vertex v = g_Vertices[baseVertexLocation + vIndices[i]];
-            uint outIdx = outIndices[i];
-
-            float4 worldPos = mul(float4(v.position, 1.0f), Model);
-            verts[outIdx].position = mul(worldPos, ViewProj);
-            verts[outIdx].worldPos = worldPos.xyz;
-            float3x3 basis = (float3x3)Model;
-            float3x3 cofactors = float3x3(cross(basis[1], basis[2]),
-                                        cross(basis[2], basis[0]),
-                                        cross(basis[0], basis[1]));
-            float determinant = dot(basis[0], cofactors[0]);
-            verts[outIdx].normal = normalize(mul(v.normal, cofactors) * (determinant < 0.0f ? -1.0f : 1.0f));
-            // Z/W store imported UVs, so they must never tint the material's RGB.
-            verts[outIdx].color = float4(1,1,1,1);
-            verts[outIdx].uv = padIndices != 0 ? v.color.zw : ProjectedMeshUV(v.position,v.normal);
-            verts[outIdx].curPos = mul(worldPos, CleanViewProj);
-            verts[outIdx].prevPos = mul(mul(float4(v.position, 1), PreviousModel), PrevCleanViewProj);
-        }
+    if (gtc < triCount) {
+        uint packed = m.PackedTriangles[gtc];
+        tris[gtc] = uint3(packed & 255u, (packed >> 8) & 255u, (packed >> 16) & 255u);
+    }
+    if (gtc < vertCount) {
+        Vertex v = g_Vertices[baseVertexLocation + m.LocalVertices[gtc]];
+        float4 worldPos = mul(float4(v.position, 1.0f), Model);
+        verts[gtc].position = mul(worldPos, ViewProj);
+        verts[gtc].worldPos = worldPos.xyz;
+        float3x3 basis = (float3x3)Model;
+        float3x3 cofactors = float3x3(cross(basis[1], basis[2]),
+                                    cross(basis[2], basis[0]),
+                                    cross(basis[0], basis[1]));
+        float determinant = dot(basis[0], cofactors[0]);
+        verts[gtc].normal = normalize(mul(v.normal, cofactors) * (determinant < 0.0f ? -1.0f : 1.0f));
+        verts[gtc].color = float4(1,1,1,1);
+        verts[gtc].uv = padIndices != 0 ? v.color.zw : ProjectedMeshUV(v.position,v.normal);
+        verts[gtc].curPos = mul(worldPos, CleanViewProj);
+        verts[gtc].prevPos = mul(mul(float4(v.position, 1), PreviousModel), PrevCleanViewProj);
     }
 }
 
 // PBR variables
 
-float3 GetSkyColor(float3 dir){return EnvironmentSky(dir,LightDir,LightColor,false);}
+float3 GetSkyColor(float3 dir){return EnvironmentSky(dir,LightDir,LightColor,KeyLightColor.a,false);}
 
 // Interleaved Gradient Noise for sub-pixel jitter
 float InterleavedGradientNoise(float2 screenPos)
@@ -375,10 +359,10 @@ PSOutput PSMain(PSInput input)
     float3 V = normalize(CameraPos - input.worldPos);
     N = normalize(N);
     if (dot(N, V) < 0.0f) N = -N; // Two-sided normal lighting support for cloth & thin geometry
-    float3 L = normalize(-LightDir);
+    float3 L = normalize(-KeyLightDir.xyz);
     float3 H = normalize(V + L);
 
-    // Cook-Torrance BRDF for Direct Sun Light
+    // Cook-Torrance BRDF for direct sun or moon light
     float3 F0 = float3(0.04f, 0.04f, 0.04f);
     F0 = MaterialF0(albedo,metallic,matReflectance);
 
@@ -410,6 +394,8 @@ PSOutput PSMain(PSInput input)
                 float bias = max(0.00012f + slopeFactor * 0.00035f, 0.00006f);
                 float2 texelSize = float2(1.0f / 2048.0f, 1.0f / 2048.0f);
                 float filterRadius = 2.2f;
+                // The wider kernel of the softer moon shadows needs more bias.
+                [flatten] if (KeyLightColor.a > 0) { filterRadius = 3.0f; bias *= 2.0f; }
 
                 // A fixed symmetric PCF kernel avoids a visible pixel-sized noise
                 // pattern when a shadow falls on a dark surface.
@@ -429,8 +415,8 @@ PSOutput PSMain(PSInput input)
         }
     }
 
-    float cloudShadow = GetCloudShadow(input.worldPos, LightDir, cloudTime, cloudDensity);
-    float3 directLight = (kD * albedo / PI + specular) * LightColor * (NdotL * shadowFactor * cloudShadow);
+    float cloudShadow = GetCloudShadow(input.worldPos, KeyLightDir.xyz, cloudTime, cloudDensity);
+    float3 directLight = (kD * albedo / PI + specular) * KeyLightColor.rgb * (NdotL * shadowFactor * cloudShadow);
 
     // --- Local Point Lights PBR Illumination ---
     [loop]
@@ -565,7 +551,7 @@ PSOutput PSMain(PSInput input)
     float3 iblSpecular = skyReflection * F_env * specRoughDecay * specOcclusion;
     float ambientCloudMod = lerp(0.70f, 1.0f, cloudShadow);
     float3 diffuseAlbedo=albedo*(1-metallic)*(1-F0);
-    float3 ambient = (DiffuseEnvironment(N,diffuseAlbedo,LightDir,LightColor)+iblSpecular)*ambientCloudMod*ao;
+    float3 ambient = (DiffuseEnvironment(N,diffuseAlbedo,LightDir,LightColor,KeyLightColor.a)+iblSpecular)*ambientCloudMod*ao;
 
     float3 emission = albedo * matEmission;
     if (emissiveIndex > 0 && emissiveIndex < 1000) {

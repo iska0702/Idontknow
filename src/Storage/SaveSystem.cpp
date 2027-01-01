@@ -16,6 +16,8 @@
 #include <iostream>
 #include <random>
 #include <mutex>
+#include <set>
+#include <ctime>
 
 namespace EngineSave {
 static std::filesystem::path SavePath(const std::string& path){return EngineProject::active?EngineProject::Path(path):std::filesystem::path(path);}
@@ -79,6 +81,24 @@ void SaveManager::CleanupLegacyFiles() {
 bool SaveManager::SaveGame(const std::string& sceneContent, const std::string& imguiContent, const std::string& saveSlotName) {
     static std::mutex saveMutex;
     std::lock_guard<std::mutex> lock(saveMutex);
+    // A save that cannot be read (other key, damage, newer version) must survive:
+    // set it aside before the first overwrite, outside the rotating backups.
+    static std::set<std::string> checkedFiles;
+    const std::string existingPath = GetSaveFilePath(saveSlotName);
+    std::error_code existingError;
+    if (!checkedFiles.count(existingPath) && std::filesystem::exists(SavePath(existingPath), existingError) &&
+        std::filesystem::file_size(SavePath(existingPath), existingError) > 0) {
+        SavePackage existing;
+        if (!LoadGame(existing, saveSlotName)) {
+            const std::string kept = existingPath + ".unreadable-" + std::to_string(static_cast<long long>(std::time(nullptr)));
+            if (!std::filesystem::copy_file(SavePath(existingPath), SavePath(kept), existingError)) {
+                std::cerr << "[Save] The existing save is unreadable and could not be copied; it was not overwritten." << std::endl;
+                return false;
+            }
+            std::cerr << "[Save] The existing save is unreadable. A copy was kept: " << kept << std::endl;
+        }
+    }
+    checkedFiles.insert(existingPath);
     if (sceneContent.size() + imguiContent.size() > 50 * 1024 * 1024) return false;
     // 1. Pack Plaintext Payload
     std::ostringstream ss;

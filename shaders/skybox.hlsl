@@ -88,14 +88,15 @@ PSOutput PSMain(PSInput input)
         // Дневное солнце (рассеивается и смягчается под дождевыми облаками)
         float scatterExponent = lerp(3.5f, 1.6f, overcast);
         float scatter = exp(-bodyDist * scatterExponent);
+        // A high sun must stand out against its own glow.
+        scatter *= lerp(1.0f, 0.45f, smoothstep(0.16f, 0.36f, sunElev));
         celestialGlow += LightColor.rgb * scatter * lerp(1.0f, 0.35f, overcast) * nonNightWeight;
-        
-        float diskThreshold = lerp(0.9985f, 0.9930f, overcast);
-        float disk = smoothstep(diskThreshold, 0.9996f, bodyDot);
-        celestialGlow += LightColor.rgb * lerp(15.0f, 1.8f, overcast) * disk * nonNightWeight;
     }
     
-    float3 finalSky = skyGradient + celestialGlow + MoonRadiance(dir, LightDir.xyz, Celestial.y);
+    float3 finalSky = skyGradient + celestialGlow + MoonHalo(dir, LightDir.xyz, Celestial.y);
+    // With clouds on, mboit_resolve draws the discs behind them.
+    if (cloudDensity <= 0.001f)
+        finalSky += SunDisk(dir, LightDir.xyz, LightColor.rgb, 0) + MoonDisk(dir, LightDir.xyz, Celestial.y);
     // Защита от NaN
     if (!any(isfinite(finalSky))) finalSky = float3(0.05f, 0.1f, 0.2f);
     finalSky = max(0.0f, finalSky);

@@ -5,13 +5,15 @@ import time
 import ftplib
 import argparse
 
+ENGINE_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
 def parse_args():
     parser = argparse.ArgumentParser(description="Upload PS4 build directory to an FTP server.")
     parser.add_argument("--host", default="192.168.10.8", help="FTP server host (default: 192.168.10.8)")
     parser.add_argument("--port", type=int, default=21, help="FTP server port (default: 21)")
     parser.add_argument("--user", default="anonymous", help="FTP username (default: anonymous)")
     parser.add_argument("--password", default="", help="FTP password (default: empty)")
-    parser.add_argument("--local", default=r"D:\MyEngine\PS4Build", help="Local directory to upload")
+    parser.add_argument("--local", default=os.path.join(ENGINE_ROOT, "PS4Build"), help="Local directory to upload")
     parser.add_argument("--remote", default="/PS4Build", help="Remote destination directory on FTP")
     parser.add_argument("--exclude-obj", action="store_true", help="Exclude intermediate obj/ directory")
     return parser.parse_args()

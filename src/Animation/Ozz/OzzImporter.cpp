@@ -65,8 +65,9 @@ bool OzzImporter::ExtractSkeletonFromFBX(const std::string& fbxPath, OzzSkeleton
         }
     };
 
-    for (const ufbx_node* bNode : boneNodes) {
-        addBoneAndAncestors(bNode);
+    // File order: the set is ordered by address, which would number the joints differently every time.
+    for (size_t ni = 0; ni < scene->nodes.count; ++ni) {
+        if (boneNodes.count(scene->nodes.data[ni])) addBoneAndAncestors(scene->nodes.data[ni]);
     }
 
     if (orderedBones.empty()) {

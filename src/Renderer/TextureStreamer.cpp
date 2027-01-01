@@ -89,6 +89,18 @@ void TextureStreamer::Update() {
     }
 }
 
+// Asset paths are UTF-8. Older scenes may contain names in the Windows code page.
+static std::string NormalizeAssetPath(std::string path) {
+    try {
+        (void)std::filesystem::u8path(path);
+    } catch (const std::exception&) {
+        const auto converted = std::filesystem::path(path).u8string();
+        path.assign(converted.begin(), converted.end());
+    }
+    std::replace(path.begin(), path.end(), '\\', '/');
+    return path;
+}
+
 void TextureStreamer::WorkerThread() {
     while (true) {
         std::shared_ptr<Texture> texture;
@@ -102,14 +114,15 @@ void TextureStreamer::WorkerThread() {
             m_loadQueue.pop();
         }
 
+        // An exception escaping a thread terminates the whole program.
+        try {
         // 1. Decode Image off main thread
         int width, height, channels;
         stbi_set_flip_vertically_on_load(false);
         
         uint8_t* data = nullptr;
         std::vector<uint8_t> encoded;
-        std::string assetPath=texture->GetFilepath();
-        std::replace(assetPath.begin(),assetPath.end(),'\\','/');
+        const std::string assetPath=NormalizeAssetPath(texture->GetFilepath());
         bool loaded=false;
         // Cooked textures contain the complete GPU-ready mip chain. Keep PNG/JPG
         // decoding as the fallback for imported or uncooked assets.
@@ -142,7 +155,7 @@ void TextureStreamer::WorkerThread() {
                 loaded=EngineStorage::ReadContentBytes(std::string(path8.begin(),path8.end()),encoded);
             }
         }
-        if(!loaded) loaded=EngineStorage::ReadContentBytes(texture->GetFilepath(),encoded);
+        if(!loaded) loaded=EngineStorage::ReadContentBytes(assetPath,encoded);
         if(loaded && !encoded.empty() && encoded.size()<static_cast<size_t>(INT_MAX))
             data=stbi_load_from_memory(encoded.data(),static_cast<int>(encoded.size()),&width,&height,&channels,4);
         if (!data) {
@@ -314,6 +327,11 @@ void TextureStreamer::WorkerThread() {
         
         m_cleanupQueue.push_back(texture);
         m_uploadedQueue.push_back(texture);
+        } catch (const std::exception& error) {
+            texture->FreeCpuData();
+            texture->SetState(TextureState::Error);
+            LOG("Texture could not be loaded: " << error.what());
+        }
     }
 }
 #else

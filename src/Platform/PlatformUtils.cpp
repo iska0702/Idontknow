@@ -56,13 +56,25 @@ std::string PlatformUtils::GetDocumentsDirectory() {
 #endif
 }
 
+#if defined(_WIN32)
+std::filesystem::path PlatformUtils::GetSharedUserDirectory() {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path target = fs::path(GetDocumentsDirectory()) / "Idontknow" / "STEAMUSER";
+    fs::create_directories(target, ec);
+    return target;
+}
+#endif
+
 std::string PlatformUtils::GetEngineUserDirectory() {
     if(EngineProject::active){auto path=EngineProject::current.Root()/"Saved";std::filesystem::create_directories(path);return path.string();}
 #if defined(ENGINE_PLATFORM_PS4) || defined(__PS4__) || defined(__ORBIS__)
     return "/data/Idontknow/USER";
+#elif defined(_WIN32)
+    return GetSharedUserDirectory().string();
 #else
     std::filesystem::path base = GetDocumentsDirectory();
-    std::filesystem::path full = base / "MyEngine" / "STEAMUSER";
+    std::filesystem::path full = base / "Idontknow" / "STEAMUSER";
     std::error_code ec;
     std::filesystem::create_directories(full, ec);
     return full.string();
@@ -111,9 +123,7 @@ std::string PlatformUtils::GetProjectRootDir() {
         std::vector<fs::path> candidates = {
             exeDir.parent_path(),
             exeDir,
-            fs::current_path(),
-            "D:/MyEngine",
-            "d:/MyEngine"
+            fs::current_path()
         };
         for (const auto& c : candidates) {
             if (c.empty()) continue;

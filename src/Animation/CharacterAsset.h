@@ -29,6 +29,14 @@ public:
     CharacterAsset();
 
     static std::shared_ptr<CharacterAsset> ImportFromFBX(const std::string& fbxPath, Renderer* renderer);
+#if defined(_WIN32)
+    // Rebuilds the character of a model that a scene loaded as a plain mesh. Null if its file has no skin.
+    static std::shared_ptr<CharacterAsset> AttachToModel(uint32_t modelId, Renderer* renderer);
+    // Gives the model buffers this character can deform (a restored scene creates static ones).
+    bool InstallGeometry(Renderer* renderer, uint32_t modelId);
+    uint32_t deformableModelId = 0;
+#endif
+    float GetHeight() const { return m_height; } // Of the unscaled mesh, in metres
 
     bool AssignFBXAnimation(int slotIndex, const std::string& fbxPath);
     bool AddCustomAnimation(const std::string& category, const std::string& name, const std::string& fbxPath);
@@ -37,7 +45,7 @@ public:
     bool BuildMotionMatching();
     void RunBoneRecognition();
 
-    void Update(float dt, Vec3 inputDir, bool isSprinting, bool isCrouching, bool isPlayMode, ID3D12Resource* pVertexBuffer);
+    void Update(float dt, Vec3 inputDir, bool isSprinting, bool isCrouching, bool isPlayMode, ID3D12Resource* pVertexBuffer, Renderer* renderer = nullptr);
 
     // Preview Controls
     void PreviewPlay(int slotIndex);
@@ -75,12 +83,14 @@ public:
     // Settings
     bool autoBuild = true;
     bool motionMatchingEnabled = true;
-    int renderModelIndex = -1; // Index in dynamic models list
+    int renderModelIndex = -1; // Index in dynamic models list, refreshed from renderModelId
+    uint32_t renderModelId = 0; // Stays valid when other models are added or deleted
+    const std::string& GetSourceFbxPath() const { return m_sourceFbxPath; }
 #if defined(_WIN32)
     Ragdoll ragdoll;
     const std::vector<Matrix4x4>& CurrentPose() const {
         if(m_isPreviewPlaying&&!m_previewModelMatrices.empty())return m_previewModelMatrices;
-        if(motionMatchingEnabled&&!m_controller.GetModelMatrices().empty())return m_controller.GetModelMatrices();
+        if(motionMatchingEnabled&&m_motionDatabase.GetNumFrames()>0&&!m_controller.GetModelMatrices().empty())return m_controller.GetModelMatrices();
         return m_skeleton.GetBindPoseModelMatrices();
     }
 #endif
@@ -94,6 +104,9 @@ private:
     MotionDatabase m_motionDatabase;
     MotionController m_controller;
     HumanoidBoneMapping m_humanoidBoneMapping;
+    float m_height = 0.0f;
+    std::vector<Matrix4x4> m_uploadedPose;
+    uint32_t m_uploadedModelId = 0;
 
     std::vector<AnimationSlot> m_slots;
 
@@ -105,6 +118,8 @@ private:
     std::vector<Matrix4x4> m_previewModelMatrices;
 
     void InitializeDefaultSlots();
+    bool LoadSkinnedMesh(const std::string& fbxPath, bool requireSkin);
+    void SetupMotionMapping();
 };
 
 } // namespace EngineAnim

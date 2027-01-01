@@ -34,7 +34,7 @@ bool DebugConsole::Initialize(Renderer* renderer, Camera* camera) {
     RegisterBuiltinCommands();
 
     LogSuccess("==================================================");
-    LogSuccess(" MyEngine Developer Console v2.0 Initialized");
+    LogSuccess(" Idontknow Developer Console v2.0 Initialized");
     LogInfo(" Type 'help' or '?' for a list of commands.");
     LogSuccess("==================================================");
     return true;

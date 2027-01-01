@@ -39,7 +39,7 @@
 
 ```powershell
 cmake -S . -B build/regression -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
-cmake --build build/regression --target MyEngineServer NetworkRegression SceneStorageRegression -j 4
+cmake --build build/regression --target IdontknowServer NetworkRegression SceneStorageRegression -j 4
 ctest --test-dir build/regression --output-on-failure
 ```
 

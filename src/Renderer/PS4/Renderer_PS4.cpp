@@ -33,8 +33,8 @@ std::vector<uint8_t> Renderer::LoadFromPak(const std::wstring& targetFile) {
     std::vector<std::string> basePaths = {
         "/app0/Contents/",
         "/app0/",
-        "/data/MyEngine/Contents/",
-        "/data/MyEngine/",
+        "/data/Idontknow/Contents/",
+        "/data/Idontknow/",
         "Contents/",
         ""
     };

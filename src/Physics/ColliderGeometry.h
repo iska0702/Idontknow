@@ -51,6 +51,8 @@ inline physx::PxShape* AttachCollider(physx::PxPhysics& physics, physx::PxRigidA
         if (cooked) { shape = PxRigidActorExt::createExclusiveShape(actor, PxTriangleMeshGeometry(cooked), material); cooked->release(); }
         return shape;
     }
+    // A sphere around a flat floor becomes a huge dome that ejects every body near it.
+    if (shapeType == 1 && hi.y-lo.y < .001f) shapeType = 0;
     PxTransform local(center + offset);
     if (shapeType != 1 && shapeType != 2 && hi.y-lo.y < .001f) local.p.y -= half.y;
     if (shapeType == 1) shape = PxRigidActorExt::createExclusiveShape(actor, PxSphereGeometry(half.maxElement()), material);

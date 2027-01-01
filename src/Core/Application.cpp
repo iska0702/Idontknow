@@ -259,29 +259,16 @@ static std::string GetEngineConfigReadPath(const std::string& filename) {
         if (std::filesystem::exists(p, ec)) return p.string();
     }
 
-    // 1. Check C:/Users/user/Documents/MyEngine/STEAMUSER/
-    std::filesystem::path userPath = std::filesystem::path("C:/Users/user/Documents/MyEngine/STEAMUSER") / filename;
-    if (std::filesystem::exists(userPath, ec)) return userPath.string();
-
-    std::filesystem::path userPathIskan = std::filesystem::path("C:/Users/iskan/Documents/MyEngine/STEAMUSER") / filename;
-    if (std::filesystem::exists(userPathIskan, ec)) return userPathIskan.string();
-
-    // 2. Check USERPROFILE Documents Idontknow STEAMUSER
+    // 1. Check Documents/Idontknow/STEAMUSER
 #if defined(_WIN32)
-    wchar_t myDocsPath[MAX_PATH] = {};
-    if (SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_MYDOCUMENTS, NULL, 0, myDocsPath))) {
-        std::filesystem::path p(myDocsPath);
-        std::filesystem::path full = p / "MyEngine" / "STEAMUSER" / filename;
-        if (std::filesystem::exists(full, ec)) {
-            return full.string();
-        }
-    }
+    std::filesystem::path full = EnginePlatform::PlatformUtils::GetSharedUserDirectory() / filename;
+    if (std::filesystem::exists(full, ec)) return full.string();
 #else
     std::filesystem::path full = std::filesystem::path(EnginePlatform::PlatformUtils::GetEngineUserDirectory()) / filename;
     if (std::filesystem::exists(full, ec)) return full.string();
 #endif
 
-    // 3. Check local Config directory
+    // 2. Check local Config directory
     std::filesystem::path local1 = std::filesystem::path("Config") / filename;
     if (std::filesystem::exists(local1, ec)) return local1.string();
     std::filesystem::path local2 = std::filesystem::path("../Config") / filename;
@@ -292,26 +279,17 @@ static std::string GetEngineConfigReadPath(const std::string& filename) {
 
 static std::string GetEngineConfigWritePath(const std::string& filename) {
     std::error_code ec;
-    // 1. Try Documents/MyEngine/STEAMUSER
+    // 1. Try Documents/Idontknow/STEAMUSER
 #if defined(_WIN32)
-    wchar_t myDocsPath[MAX_PATH] = {};
-    if (SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_MYDOCUMENTS, NULL, 0, myDocsPath))) {
-        std::filesystem::path p(myDocsPath);
-        std::filesystem::path dir = p / "MyEngine" / "STEAMUSER";
-        std::filesystem::create_directories(dir, ec);
-        if (!ec) return (dir / filename).string();
-    }
+    std::filesystem::path dir = EnginePlatform::PlatformUtils::GetSharedUserDirectory();
+    if (std::filesystem::is_directory(dir, ec)) return (dir / filename).string();
 #else
     std::filesystem::path dir(EnginePlatform::PlatformUtils::GetEngineUserDirectory());
     std::filesystem::create_directories(dir, ec);
     if (!ec) return (dir / filename).string();
 #endif
 
-    // 2. Try C:/Users/user/Documents/MyEngine/STEAMUSER
-    std::filesystem::path userDir("C:/Users/user/Documents/MyEngine/STEAMUSER");
-    std::filesystem::create_directories(userDir, ec);
-    if (!ec && std::filesystem::exists(userDir, ec)) return (userDir / filename).string();
-
+    // 2. Fall back to the local Config directory
     std::filesystem::create_directories("Config", ec);
     return (std::filesystem::path("Config") / filename).string();
 }
@@ -342,12 +320,16 @@ std::string Application::CaptureScene() {
     EnginePhysics::WriteWater(file, EnginePhysics::WaterSimulation::Get().settings);
     file << "CELESTIAL_LIGHT " << m_renderer->GetSunIntensity() << ' ' << m_renderer->GetMoonIntensity() << ' '
          << m_renderer->GetMoonCloudRadius() << ' ' << m_renderer->GetCloudViewDistance() << '\n';
+    file << "CLOUD_LAYERS " << m_renderer->GetMidCloudAmount() << ' ' << m_renderer->GetHighCloudAmount() << '\n';
     file << "DLSS_RR " << static_cast<int>(m_renderer->GetDLSSRayReconstructionVersion()) << "\n";
     file << "GI_INTENSITY " << m_renderer->GetSSGIIntensity() << "\n";
     file << "RTGI_QUALITY " << m_renderer->GetRTGISamples() << ' ' << m_renderer->GetRTGIBounces() << '\n';
     file << "PATH_TRACING_SAMPLES " << m_renderer->GetPathTracingSamples() << "\n";
     file << "AUDIO_MASTER_VOLUME " << EngineAudio::AudioSystem::Get().GetMasterVolume() << '\n';
 #if defined(_WIN32)
+    file << "RTX_MEGA_GEOMETRY " << m_renderer->IsMegaGeometryEnabled() << '\n';
+    file << "VIRTUAL_GEOMETRY " << m_renderer->IsVirtualGeometryEnabled() << ' '
+        << m_renderer->GetGeometryErrorPixels() << ' ' << m_renderer->GetGeometryBudgetMB() << '\n';
     file << "GRAPHICS_UPSCALER_OPTIONS " << m_renderer->GetUpscaleSharpness() << ' '
         << m_renderer->IsDLSSGRequested() << ' ' << m_renderer->GetDLSSGMultiplier() << ' '
         << m_renderer->IsFSRFrameGenEnabled() << ' ' << m_renderer->IsXeSSFrameGenEnabled() << '\n';
@@ -448,6 +430,7 @@ std::string Application::CaptureScene() {
     file << "RAIN_PRESET " << static_cast<int>(rainSettings.weather) << "\n";
     file << "RAIN_TEMPERATURE " << rainSettings.temperatureC << ' ' << rainSettings.automaticPrecipitation << '\n';
     file << "RAIN_ENABLED " << (rainSettings.enabled ? 1 : 0) << "\n";
+    file << "RAIN_PHYSICS " << rainSettings.rainPhysicsEnabled << "\n";
     file << "RAIN_INTENSITY " << rainSettings.intensity << "\n";
     file << "RAIN_PARTICLES " << rainSettings.particleCount << "\n";
     file << "RAIN_AREA " << rainSettings.areaRadius << "\n";
@@ -533,6 +516,8 @@ void Application::ApplyScene(const std::string& sceneData) {
     m_limitFrameRate = false;
     EngineAudio::AudioSystem::Get().SetMasterVolume(1.0f);
 #if defined(_WIN32)
+    m_renderer->SetMegaGeometryEnabled(true);
+    m_renderer->SetVirtualGeometrySettings(true,1.5f,256);
     m_renderer->SetUpscaleSharpness(.5f);
     m_renderer->SetDLSSGActive(false);
     m_renderer->SetFSRFrameGenEnabled(false);
@@ -551,6 +536,7 @@ void Application::ApplyScene(const std::string& sceneData) {
     m_worldClockEnabled = false;
     m_worldClockRunning = false;
     m_renderer->SetCelestialLighting(1.f, 1.f, 55.f, 40.f);
+    m_renderer->SetCloudLayers(.5f, .45f);
 
     std::string line;
     m_renderer->SynchronizeForUpdate();
@@ -591,6 +577,7 @@ void Application::ApplyScene(const std::string& sceneData) {
                 sceneWeather.GetSettings().automaticPrecipitation = automatic;
             }
         }
+        else if (tag == "RAIN_PHYSICS") iss >> EngineRain::RainSystem::Get().GetSettings().rainPhysicsEnabled;
         else if (tag == "RAIN_ENABLED") { int val; iss >> val; EngineRain::RainSystem::Get().GetSettings().enabled = (val != 0); }
         else if (tag == "RAIN_INTENSITY") iss >> EngineRain::RainSystem::Get().GetSettings().intensity;
         else if (tag == "RAIN_PARTICLES") iss >> EngineRain::RainSystem::Get().GetSettings().particleCount;
@@ -660,6 +647,16 @@ void Application::ApplyScene(const std::string& sceneData) {
             continue;
         }
 #if defined(_WIN32)
+        if (tag == "RTX_MEGA_GEOMETRY") {
+            bool enabled; if (iss >> enabled) m_renderer->SetMegaGeometryEnabled(enabled);
+            continue;
+        }
+        if (tag == "VIRTUAL_GEOMETRY") {
+            bool enabled; float error; int budget;
+            if (iss >> enabled >> error >> budget && std::isfinite(error))
+                m_renderer->SetVirtualGeometrySettings(enabled,error,budget);
+            continue;
+        }
         if (tag == "GRAPHICS_UPSCALER_OPTIONS") {
             float sharpness;
             bool dlss, fsr, xess;
@@ -693,6 +690,11 @@ void Application::ApplyScene(const std::string& sceneData) {
             float sun, moon, radius, distance;
             if (iss >> sun >> moon >> radius >> distance)
                 m_renderer->SetCelestialLighting(sun, moon, radius, distance);
+            continue;
+        }
+        if (tag == "CLOUD_LAYERS") {
+            float mid, high;
+            if (iss >> mid >> high) m_renderer->SetCloudLayers(mid, high);
             continue;
         }
         if (tag == "WATER_VOLUME") {
@@ -934,7 +936,11 @@ bool Application::Initialize() {
 #if defined(ENGINE_RELEASE)
     EngineSteam::SteamSystem::Get().Initialize(EngineProject::current.steamAppId, EngineProject::current.steamRestart);
 #else
-    EngineSteam::SteamSystem::Get().Initialize(EngineProject::current.steamAppId, false);
+    // Steam injects its overlay into D3D12. Measurements must run without it.
+    if (m_benchmarkFrameLimit || wcsstr(GetCommandLineW(), L"--no-steam"))
+        LOG("Steamworks skipped (benchmark or --no-steam)");
+    else
+        EngineSteam::SteamSystem::Get().Initialize(EngineProject::current.steamAppId, false);
 #endif
 #endif
 
@@ -1585,7 +1591,7 @@ int Application::Run() {
             auto& rainSys = EngineRain::RainSystem::Get();
 #if defined(_WIN32)
             auto& rainPhysics = EnginePhysics::PhysicsSystem::Get();
-            if (rainPhysics.GetScene() && rainSys.GetSettings().enabled && rainSys.GetSettings().surface.enabled) {
+            if (rainPhysics.GetScene() && rainSys.GetSettings().enabled && rainSys.GetSettings().UsesSurfaceCollision()) {
                 auto precipitationBounds = colBoxes;
                 precipitationBounds.insert(precipitationBounds.end(), precipitationFloors.begin(), precipitationFloors.end());
                 rainSys.Update(dt, m_camera->GetPosition(), precipitationBounds,
@@ -2025,7 +2031,7 @@ int Application::Run() {
             UpdateWaterSurface(*m_renderer);
             static RainCatchmentSurface rainCatchment;
             rainCatchment.Update(*m_renderer, EnginePhysics::PhysicsSystem::Get(), realFrameTime,
-                rainIntensity, rainSettings.zone);
+                rainIntensity, rainSettings.zone, rainSettings.rainPhysicsEnabled);
 #endif
 
             // Update XPBD Cloth Physics System
@@ -2254,6 +2260,10 @@ int Application::Run() {
                         if(ImGui::BeginMenu("Create")) {
                             XMFLOAT3 p=m_camera->GetPosition(), f=m_camera->GetForwardVector();p.x+=f.x*5;p.z+=f.z*5;p.y=1;
                             if(ImGui::MenuItem("Vehicle (car)")) { EnginePhysics::PhysicsSystem::Get().SpawnVehicle(m_renderer.get(),p);s_selectedModelType=1;s_selectedModelIndex=(int)m_renderer->GetModels().size()-14;sceneDirty=true; }
+                            if(ImGui::MenuItem("Ragdoll skeleton")) {
+                                if(EngineAnim::AnimationSystem::Get().SpawnRagdollSkeleton(m_renderer.get(),{p.x,0,p.z})){s_selectedModelType=2;s_selectedModelIndex=(int)m_renderer->GetDynamicModels().size()-1;sceneDirty=true;}
+                                else MessageBoxA(nullptr,"Could not load Content/Characters/RagdollSkeleton/RagdollSkeleton.fbx.","Ragdoll skeleton",MB_OK|MB_ICONERROR);
+                            }
                             if(ImGui::MenuItem("Cube")) { m_renderer->SpawnCube(p);s_selectedModelType=1;s_selectedModelIndex=(int)m_renderer->GetModels().size()-1;sceneDirty=true; }
                             if(ImGui::MenuItem("Sphere")) { m_renderer->SpawnSphere(p);s_selectedModelType=1;s_selectedModelIndex=(int)m_renderer->GetModels().size()-1;sceneDirty=true; }
                             if(ImGui::MenuItem("Plane")) { p.y=0;m_renderer->SpawnPlane(p);s_selectedModelType=1;s_selectedModelIndex=(int)m_renderer->GetModels().size()-1;sceneDirty=true; }
@@ -2718,7 +2728,7 @@ int Application::Run() {
                     if(const auto* payload=ImGui::GetDragDropPayload();payload&&payload->IsDataType("IDK_ASSET")&&ImGui::IsMouseReleased(0)&&!ImGui::IsWindowHovered(ImGuiHoveredFlags_AnyWindow|ImGuiHoveredFlags_AllowWhenBlockedByActiveItem)){
                         std::filesystem::path path=std::filesystem::u8path(static_cast<const char*>(payload->Data));auto ext=path.extension().string();std::transform(ext.begin(),ext.end(),ext.begin(),::tolower);
                         auto p=m_camera->GetPosition(),forward=m_camera->GetForwardVector();p.x+=forward.x*4;p.y+=forward.y*4;p.z+=forward.z*4;
-                        if(ext==".obj"||ext==".fbx"||ext==".gltf"||ext==".glb"){m_renderer->SpawnDynamicRenderModel(path.generic_string().c_str(),p);sceneDirty=true;}
+                        if(ext==".obj"||ext==".fbx"||ext==".gltf"||ext==".glb"){m_renderer->SpawnDynamicRenderModel(static_cast<const char*>(payload->Data),p);sceneDirty=true;}
                         if(ext==".prefab"){auto prefab=EnginePrefab::PrefabSystem::Get().LoadPrefab(path.generic_string());if(prefab){EnginePrefab::PrefabSystem::Get().InstantiateWithRenderer(prefab->GetName(),m_renderer.get(),nullptr,p);sceneDirty=true;}}
                     }
 
@@ -2884,7 +2894,7 @@ int Application::Run() {
                                     if(auto payload=ImGui::AcceptDragDropPayload("IDK_ASSET")){
                                         std::filesystem::path dropped=std::filesystem::u8path(static_cast<const char*>(payload->Data));
                                         auto ext=dropped.extension().string();std::transform(ext.begin(),ext.end(),ext.begin(),::tolower);
-                                        if(ext==".png"||ext==".jpg"||ext==".jpeg"||ext==".bmp"||ext==".tga"||ext==".dds"){path=dropped.generic_string();tex=m_renderer->LoadTexture(path);idx=-1;sceneDirty=true;}
+                                        if(ext==".png"||ext==".jpg"||ext==".jpeg"||ext==".bmp"||ext==".tga"||ext==".dds"){path=static_cast<const char*>(payload->Data);tex=m_renderer->LoadTexture(path);idx=-1;sceneDirty=true;}
                                     }
                                     ImGui::EndDragDropTarget();
                                 }
@@ -3807,6 +3817,14 @@ int Application::Run() {
                         sceneDirty = true;
                     }
 #if defined(_WIN32)
+                    float midClouds = m_renderer->GetMidCloudAmount();
+                    float highClouds = m_renderer->GetHighCloudAmount();
+                    bool layersChanged = ImGui::SliderFloat("Middle clouds (altocumulus)", &midClouds, 0.f, 1.f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+                    layersChanged |= ImGui::SliderFloat("High clouds (cirrus)", &highClouds, 0.f, 1.f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+                    if (layersChanged) {
+                        m_renderer->SetCloudLayers(midClouds, highClouds);
+                        sceneDirty = true;
+                    }
                     float sunPower = m_renderer->GetSunIntensity();
                     float moonPower = m_renderer->GetMoonIntensity();
                     float moonRadius = m_renderer->GetMoonCloudRadius();
@@ -4637,7 +4655,11 @@ int Application::Run() {
                         // 3. Surface Interaction Section
                         ImGui::Spacing();
                         ImGui::SeparatorText("Surface");
-                        ImGui::Checkbox("Surface Interaction", &settings.surface.enabled);
+                        if (!snowPreset) {
+                            sceneDirty |= ImGui::Checkbox("Rain physics", &settings.rainPhysicsEnabled);
+                            ImGui::TextDisabled("Rain falls vertically; wind does not tilt drops");
+                        }
+                        sceneDirty |= ImGui::Checkbox("Surface Interaction", &settings.surface.enabled);
                         if (settings.surface.enabled && !snowPreset) {
                             ImGui::Checkbox("Enable Wetness", &settings.surface.wetnessEnabled);
                             if (settings.surface.wetnessEnabled) {
@@ -4651,6 +4673,7 @@ int Application::Run() {
                                 ImGui::ProgressBar(stats.currentPuddle, ImVec2(-1, 0), "Puddle Level");
                             }
 
+                            ImGui::BeginDisabled(!settings.rainPhysicsEnabled);
                             ImGui::Checkbox("Enable Splash", &settings.surface.splashesEnabled);
                             if (settings.surface.splashesEnabled) {
                                 ImGui::SliderFloat("Splash Intensity", &settings.surface.splashIntensity, 0.0f, 2.0f, "%.2f");
@@ -4660,6 +4683,7 @@ int Application::Run() {
                             if (settings.surface.surfaceFlowEnabled) {
                                 ImGui::SliderFloat("Trail Strength", &settings.surface.trailStrength, 0.0f, 2.0f, "%.2f");
                             }
+                            ImGui::EndDisabled();
                         }
 
                         // 4. Camera Drops Section
@@ -6290,6 +6314,10 @@ int Application::Run() {
                                 if (deleteDynIdx >= 0 && deleteDynIdx < static_cast<int>(dynModels.size())) {
                                     EnginePhysics::PhysicsSystem::Get().RemoveActorForModel(dynModels[deleteDynIdx].modelId);
                                     dynModels.erase(dynModels.begin() + deleteDynIdx);
+                                    if (s_selectedModelType == 2) {
+                                        if (s_selectedModelIndex == deleteDynIdx) { s_selectedModelType = 0; s_selectedModelIndex = -1; }
+                                        else if (s_selectedModelIndex > deleteDynIdx) --s_selectedModelIndex;
+                                    }
                                     m_renderer->InvalidateRaytracingScene();
                                 }
                                 ImGui::EndTable();

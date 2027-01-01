@@ -201,11 +201,38 @@ void SpotLightComponent::DrawUI() {
 #endif
 }
 
+void AudioEmitterComponent::Stop() {
+    if (soundId != 0) EngineAudio::AudioSystem::Get().StopSound(soundId);
+    soundId = 0;
+    m_started = false;
+}
+
+void AudioEmitterComponent::OnDetach() {
+    Stop();
+    Component::OnDetach();
+}
+
 void AudioEmitterComponent::Update(float dt) {
-    if (!m_owner || !isPlaying) return;
-    XMFLOAT3 pos = m_owner->GetTransform().GetWorldPosition();
-    if (soundId != 0) {
-        EngineAudio::AudioSystem::Get().SetSoundPosition(soundId, pos.x, pos.y, pos.z);
+    if (!m_owner) return;
+    if (!isPlaying || soundPath.empty()) {
+        Stop();
+        return;
+    }
+
+    auto& audio = EngineAudio::AudioSystem::Get();
+    const XMFLOAT3 pos = m_owner->GetTransform().GetWorldPosition();
+    if (!m_started) {
+        m_started = true;
+        m_appliedVolume = volume;
+        soundId = audio.Play3D(soundPath, pos.x, pos.y, pos.z, EngineAudio::AudioBus::SFX,
+                               volume, 1.0f, 1.0f, maxDistance, loop);
+        return;
+    }
+    if (soundId == 0) return;
+    audio.SetSoundPosition(soundId, pos.x, pos.y, pos.z);
+    if (volume != m_appliedVolume) {
+        audio.SetSoundVolume(soundId, volume);
+        m_appliedVolume = volume;
     }
 }
 

@@ -37,7 +37,7 @@ public:
         if(outPipe)SetHandleInformation(GetStdHandle(STD_OUTPUT_HANDLE),HANDLE_FLAG_INHERIT,0);
         if(errPipe)SetHandleInformation(GetStdHandle(STD_ERROR_HANDLE),HANDLE_FLAG_INHERIT,0);
         if(!GetConsoleWindow())AllocConsole();
-        SetConsoleTitleW(L"MyEngine Editor — Console");
+        SetConsoleTitleW(L"Idontknow Editor — Console");
         SetConsoleOutputCP(CP_UTF8); SetConsoleCP(CP_UTF8);
         console=CreateFileW(L"CONOUT$",GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,0,nullptr);
         // Keep benchmark pipes intact while also displaying their output.
@@ -57,7 +57,7 @@ public:
         std::cout.clear();std::cerr.clear();std::clog.clear();
         SetConsoleCtrlHandler(Handle,TRUE);
         Write("[Editor] Console ready. Log: "+path.string());
-        Write("[Editor] Ctrl+C stops the editor. MYENGINE_RENDER_TRACE=1 enables per-frame render tracing.");
+        Write("[Editor] Ctrl+C stops the editor. IDONTKNOW_RENDER_TRACE=1 enables per-frame render tracing.");
     }
     ~EditorConsole() {
         Write("[Editor] Shutdown complete.");

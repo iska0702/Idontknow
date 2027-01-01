@@ -5,8 +5,8 @@
 param(
     [string]$OutputPath = "PS4Build/sce_sys/param.sfo",
     [string]$Title = "Idontknow PS4",
-    [string]$TitleId = "MYENG0001",
-    [string]$ContentId = "IV0000-MYENG0001_00-MYENGINE00000001",
+    [string]$TitleId = "IDKN00001",
+    [string]$ContentId = "IV0000-IDKN00001_00-IDONTKNOW0000001",
     [string]$Version = "01.00",
     [string]$Category = "gd" # Game Digital
 )

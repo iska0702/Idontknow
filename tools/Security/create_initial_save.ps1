@@ -1,7 +1,7 @@
 # create_initial_save.ps1
-# Creates rich compressed & encrypted Save1.save in C:\Users\iskan\Documents\Idontknow\STEAMUSER\
+# Creates rich compressed & encrypted Save1.save in the current user's Documents\Idontknow\STEAMUSER\
 
-$steamUser = "C:\Users\iskan\Documents\Idontknow\STEAMUSER"
+$steamUser = Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'Idontknow\STEAMUSER'
 if (!(Test-Path $steamUser)) {
     New-Item -ItemType Directory -Force -Path $steamUser | Out-Null
 }

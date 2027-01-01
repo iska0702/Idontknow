@@ -1,5 +1,5 @@
 -- demo_game.lua
--- Example game script for MyEngine
+-- Example game script for Idontknow
 -- Callbacks: OnStart(), OnUpdate(dt), OnEvent(name, data)
 
 local timer = 0.0

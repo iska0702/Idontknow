@@ -560,7 +560,8 @@ HumanoidBoneMapping BoneClassifierAI::ClassifySkeleton(const OzzSkeleton& skelet
         }
     }
 
-    std::sort(sortedCandidates.begin(), sortedCandidates.end(), [](const auto& a, const auto& b) {
+    // Equal scores keep the joint order, parents first: "Head" wins over its tip "HeadTop_End".
+    std::stable_sort(sortedCandidates.begin(), sortedCandidates.end(), [](const auto& a, const auto& b) {
         return a.confidence > b.confidence;
     });
 

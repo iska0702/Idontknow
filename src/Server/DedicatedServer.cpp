@@ -358,6 +358,8 @@ void DedicatedServer::RunConsoleInputThread() {
 
 void DedicatedServer::ProcessConsoleCommand(const std::string& cmdLine) {
     std::string trimmed = cmdLine;
+    // PowerShell and .NET prepend a UTF-8 BOM to redirected input on a UTF-8 console.
+    while (trimmed.rfind("\xEF\xBB\xBF", 0) == 0) trimmed.erase(0, 3);
     trimmed.erase(0, trimmed.find_first_not_of(" \t\r\n"));
     trimmed.erase(trimmed.find_last_not_of(" \t\r\n") + 1);
     if (trimmed.empty()) return;

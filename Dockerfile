@@ -1,5 +1,5 @@
 # ==============================================================================
-# Dockerfile for MyEngine Dedicated Server
+# Dockerfile for Idontknow Dedicated Server
 # Multi-stage lightweight headless UDP server image
 # ==============================================================================
 
@@ -32,10 +32,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 
 # Copy binary from builder
-COPY --from=builder /build/bin/MyEngineServer /app/MyEngineServer
+COPY --from=builder /build/bin/IdontknowServer /app/IdontknowServer
 
 # Default configuration
-RUN echo "server_name = MyEngine Docker Server\nport = 7777\nmax_players = 32\ntick_rate = 60.0\nnetwork_rate = 20.0" > /app/server.cfg
+RUN echo "server_name = Idontknow Docker Server\nport = 7777\nmax_players = 32\ntick_rate = 60.0\nnetwork_rate = 20.0" > /app/server.cfg
 
 # Expose default UDP game port
 EXPOSE 7777/udp
@@ -44,5 +44,5 @@ EXPOSE 7777/udp
 RUN useradd -u 1000 -m serveruser && chown -R serveruser:serveruser /app
 USER serveruser
 
-ENTRYPOINT ["/app/MyEngineServer"]
+ENTRYPOINT ["/app/IdontknowServer"]
 CMD ["--port", "7777"]

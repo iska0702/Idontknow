@@ -17,9 +17,11 @@ if /I "%~1"=="release" if not "%IDK_INTERNAL_PROJECT_BUILD%"=="1" (
 set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
 set "VSINSTALL="
 if exist "%VSWHERE%" for /f "delims=" %%V in ('"%VSWHERE%" -latest -products * -property installationPath') do set "VSINSTALL=%%V"
-if not defined VSINSTALL if exist "D:\Programs\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvarsall.bat" set "VSINSTALL=D:\Programs\Microsoft Visual Studio\18\Community"
+:: IDK_VS_PATH overrides the search when Visual Studio is not registered with its installer.
+if defined IDK_VS_PATH set "VSINSTALL=%IDK_VS_PATH%"
+if not defined VSINSTALL if defined VSINSTALLDIR set "VSINSTALL=%VSINSTALLDIR%"
 if not defined VSINSTALL (
-    echo ERROR: Visual Studio installation not found.
+    echo ERROR: Visual Studio installation not found. Set IDK_VS_PATH to its folder.
     exit /b 1
 )
 set "VCVARS=%VSINSTALL%\VC\Auxiliary\Build\vcvarsall.bat"
@@ -27,18 +29,24 @@ if not exist "%VCVARS%" (
     echo ERROR: C++ build tools missing: "%VCVARS%"
     exit /b 1
 )
+:: VsDevCmd.bat calls vswhere.exe by bare name from its own folder, which fails
+:: when NoDefaultCurrentDirectoryInExePath is set.
+set "PATH=%PATH%;%ProgramFiles(x86)%\Microsoft Visual Studio\Installer"
 call "%VCVARS%" x64
 if errorlevel 1 exit /b !errorlevel!
 :: Some VS installations do not discover a Windows SDK on a custom drive.
 :: Keep the configured SDK when present, otherwise locate a complete local SDK.
 if "%WindowsSDKVersion%"=="\" (
-    set "LOCAL_SDK_ROOT=D:\Windows Kits\10"
+    set "LOCAL_SDK_ROOT="
     set "LOCAL_SDK_VERSION="
-    for /f "delims=" %%V in ('dir /b /ad /o-n "D:\Windows Kits\10\Include\10.*" 2^>nul') do (
-        if not defined LOCAL_SDK_VERSION if exist "!LOCAL_SDK_ROOT!\Include\%%V\um\Windows.h" if exist "!LOCAL_SDK_ROOT!\Include\%%V\ucrt\crtdbg.h" if exist "!LOCAL_SDK_ROOT!\Lib\%%V\um\x64\kernel32.lib" if exist "!LOCAL_SDK_ROOT!\Lib\%%V\ucrt\x64\ucrt.lib" set "LOCAL_SDK_VERSION=%%V"
+    if defined IDK_WINDOWS_SDK call :FIND_WINDOWS_SDK "!IDK_WINDOWS_SDK!"
+    for /f "tokens=2,*" %%A in ('reg query "HKLM\SOFTWARE\Microsoft\Windows Kits\Installed Roots" /v KitsRoot10 /reg:32 2^>nul') do call :FIND_WINDOWS_SDK "%%B"
+    for %%D in (C D E F G H I J K L M N O P Q R S T U V W X Y Z) do (
+        call :FIND_WINDOWS_SDK "%%D:\Program Files (x86)\Windows Kits\10"
+        call :FIND_WINDOWS_SDK "%%D:\Windows Kits\10"
     )
     if not defined LOCAL_SDK_VERSION (
-        echo ERROR: No complete Windows SDK found. Configure the Windows SDK in Visual Studio.
+        echo ERROR: No complete Windows SDK found. Install it with Visual Studio or set IDK_WINDOWS_SDK to its Windows Kits\10 folder.
         exit /b 1
     )
     set "WindowsSdkDir=!LOCAL_SDK_ROOT!\"
@@ -113,7 +121,7 @@ if /I "%TARGET_CHOICE%"=="orbis"        goto SET_PS4_CLIENT
 if /I "%TARGET_CHOICE%"=="all"          goto SET_ALL
 
 :SET_EDITOR_STEAM
-if /I "%MYENGINE_ENABLE_STEAM%"=="0" goto SET_EDITOR_STANDALONE
+if /I "%IDONTKNOW_ENABLE_STEAM%"=="0" goto SET_EDITOR_STANDALONE
 set TARGET_DIR=EditorBuild
 set TARGET_NAME=Editor Build (Steamworks SDK v1.65)
 set MODE_DEFINE=/DENGINE_EDITOR=1 /DENGINE_PLATFORM_STEAM=1
@@ -129,7 +137,7 @@ goto BUILD_CLIENT
 
 :SET_RELEASE_STEAM
 if not "%IDK_INTERNAL_PROJECT_BUILD%"=="1" goto BUILD_DEFAULT_PROJECT_STEAM
-if /I "%MYENGINE_ENABLE_STEAM%"=="0" goto SET_RELEASE_STANDALONE
+if /I "%IDONTKNOW_ENABLE_STEAM%"=="0" goto SET_RELEASE_STANDALONE
 set TARGET_DIR=.ProjectBuild
 set TARGET_NAME=Release Game Build (Steamworks SDK v1.65)
 set MODE_DEFINE=/DENGINE_RELEASE=1 /DENGINE_PLATFORM_STEAM=1
@@ -293,7 +301,10 @@ if exist "%DXC_EXE%" (
     "%DXC_EXE%" -T ps_6_0 -E PSMain -Fo Contents\shaders\ssao_blur_PSMain.cso ..\shaders\ssao_blur.hlsl > nul
     "%DXC_EXE%" -T vs_6_5 -E VSMain -Fo Contents\shaders\fsr_upscale_VSMain.cso ..\shaders\fsr_upscale.hlsl > nul
     "%DXC_EXE%" -T ps_6_5 -E PSMain -Fo Contents\shaders\fsr_upscale_PSMain.cso ..\shaders\fsr_upscale.hlsl > nul
-    "%DXC_EXE%" -T lib_6_3 -Fo Contents\shaders\raytracing_.cso ..\shaders\raytracing.hlsl > nul
+    "%DXC_EXE%" -T lib_6_5 -Fo Contents\shaders\raytracing_.cso ..\shaders\raytracing.hlsl > nul
+    "%DXC_EXE%" -T lib_6_5 -Fo Contents\shaders\raytracing_mega_.cso ..\shaders\raytracing_mega.hlsl
+    if errorlevel 1 exit /b 1
+    if errorlevel 1 exit /b 1
     
     :: Copy HLSL files for runtime fallback
     copy /Y ..\shaders\*.hlsl Contents\shaders\ > nul
@@ -331,7 +342,7 @@ if exist Contents\world.pak del /Q Contents\world.pak > nul 2>&1
 if exist Contents\*.level del /Q Contents\*.level > nul 2>&1
 
 :: Source files list including Networking and Epic/Steam
-set SOURCES=..\src\Core\main.cpp ..\src\Core\ProjectBuilder.cpp ..\src\Core\Application.cpp ..\src\Core\Window.cpp ..\src\Renderer\Renderer.cpp ..\src\RayTracing\DXR\DXRSystem.cpp ..\src\Upscaling\DLSS\DLSSSystem.cpp ..\src\Upscaling\XeSS\XeSSSystem.cpp ..\src\Storage\DirectStorage\DirectStorageSystem.cpp ..\src\Platform\PlatformUtils.cpp ..\src\Storage\PakCompression.cpp ..\src\Renderer\ModelLoader.cpp ..\src\Renderer\Camera.cpp ..\src\Renderer\CameraSystem.cpp ..\src\Core\Timer.cpp ..\src\Renderer\TextureStreamer.cpp ..\src\Renderer\Texture.cpp ..\src\Sequencer\Sequencer.cpp ..\src\Security\SecuritySystem.cpp ..\src\Security\MBAObfuscator.cpp ..\src\Security\VirtualMachine.cpp ..\src\Security\HardwareID.cpp ..\src\Security\LicenseSystem.cpp ..\src\Rain\RainSystem.cpp ..\src\Rain\WeatherSystem.cpp ..\src\Physics\PhysicsSystem.cpp ..\src\Physics\ClothSystem.cpp ..\src\Physics\HairSystem.cpp ..\src\Physics\CharacterController.cpp ..\src\UI\WebMenuSystem.cpp ..\src\UI\ContentBrowser.cpp ..\src\Level\LevelSystem.cpp ..\src\Storage\SaveSystem.cpp ..\src\Steam\SteamSystem.cpp ..\src\Epic\EpicSystem.cpp ..\src\Discord\DiscordSystem.cpp ..\src\Animation\SkinnedMesh.cpp ..\src\Animation\CharacterAsset.cpp ..\src\Animation\AnimationSystem.cpp ..\src\Animation\BoneClassifierAI.cpp ..\src\Animation\BoneMappingWindow.cpp ..\src\Animation\Ozz\OzzRuntime.cpp ..\src\Animation\Ozz\OzzSerializer.cpp ..\src\Animation\Ozz\OzzImporter.cpp ..\src\Animation\MotionMatching\MotionDatabase.cpp ..\src\Animation\MotionMatching\MotionTrajectory.cpp ..\src\Animation\MotionMatching\MotionMatcher.cpp ..\src\Animation\MotionMatching\MotionController.cpp ..\src\Input\DualSense.cpp ..\src\Input\DualShock.cpp ..\src\Audio\DualSenseAudio.cpp ..\src\Audio\AudioSystem.cpp ..\ThirdParty\Libraries\EngineDependencies\ufbx.c ..\ThirdParty\Libraries\EngineDependencies\lua54\lua-5.4.7\src\onelua.c ..\src\Networking\BitWriter.cpp ..\src\Networking\BitReader.cpp ..\src\Networking\Packet.cpp ..\src\Networking\NetworkSocket.cpp ..\src\Networking\NetworkConnection.cpp ..\src\Networking\NetworkObject.cpp ..\src\Networking\NetworkReplication.cpp ..\src\Networking\ServerAntiCheat.cpp ..\src\Networking\ClientAntiCheat.cpp ..\src\Networking\NetworkServer.cpp ..\src\Networking\NetworkClient.cpp ..\src\Networking\MultiplayerManager.cpp ..\src\Scene\SceneNode.cpp ..\src\Scene\SceneGraph.cpp ..\src\Script\ScriptSystem.cpp ..\src\Script\NativeScriptSystem.cpp ..\src\AI\NavMesh.cpp ..\src\AI\NavAgent.cpp ..\src\AI\NavigationSystem.cpp ..\src\VFX\ParticleEmitter.cpp ..\src\VFX\ParticleSystem.cpp ..\src\Terrain\TerrainSystem.cpp ..\src\PostProcess\PostProcessSystem.cpp ..\src\Asset\AssetRegistry.cpp ..\src\Prefab\Prefab.cpp ..\src\Prefab\PrefabSystem.cpp ..\src\Debug\Profiler.cpp ..\src\Debug\DebugConsole.cpp ..\src\Input\InputMapping.cpp
+set SOURCES=..\src\Core\main.cpp ..\src\Core\ProjectBuilder.cpp ..\src\Core\Application.cpp ..\src\Core\Window.cpp ..\src\Renderer\Renderer.cpp ..\src\RayTracing\DXR\DXRSystem.cpp ..\src\Upscaling\DLSS\DLSSSystem.cpp ..\src\Upscaling\XeSS\XeSSSystem.cpp ..\src\Storage\DirectStorage\DirectStorageSystem.cpp ..\src\Platform\PlatformUtils.cpp ..\src\Storage\PakCompression.cpp ..\src\Renderer\ModelLoader.cpp ..\ThirdParty\Libraries\meshoptimizer\allocator.cpp ..\ThirdParty\Libraries\meshoptimizer\simplifier.cpp ..\ThirdParty\Libraries\meshoptimizer\indexgenerator.cpp ..\ThirdParty\Libraries\meshoptimizer\vfetchoptimizer.cpp ..\src\Renderer\Camera.cpp ..\src\Renderer\CameraSystem.cpp ..\src\Core\Timer.cpp ..\src\Renderer\TextureStreamer.cpp ..\src\Renderer\Texture.cpp ..\src\Sequencer\Sequencer.cpp ..\src\Security\SecuritySystem.cpp ..\src\Security\MBAObfuscator.cpp ..\src\Security\VirtualMachine.cpp ..\src\Security\HardwareID.cpp ..\src\Security\LicenseSystem.cpp ..\src\Rain\RainSystem.cpp ..\src\Rain\WeatherSystem.cpp ..\src\Physics\PhysicsSystem.cpp ..\src\Physics\ClothSystem.cpp ..\src\Physics\HairSystem.cpp ..\src\Physics\CharacterController.cpp ..\src\UI\WebMenuSystem.cpp ..\src\UI\ContentBrowser.cpp ..\src\Level\LevelSystem.cpp ..\src\Storage\SaveSystem.cpp ..\src\Steam\SteamSystem.cpp ..\src\Epic\EpicSystem.cpp ..\src\Discord\DiscordSystem.cpp ..\src\Animation\SkinnedMesh.cpp ..\src\Animation\CharacterAsset.cpp ..\src\Animation\AnimationSystem.cpp ..\src\Animation\BoneClassifierAI.cpp ..\src\Animation\BoneMappingWindow.cpp ..\src\Animation\Ozz\OzzRuntime.cpp ..\src\Animation\Ozz\OzzSerializer.cpp ..\src\Animation\Ozz\OzzImporter.cpp ..\src\Animation\MotionMatching\MotionDatabase.cpp ..\src\Animation\MotionMatching\MotionTrajectory.cpp ..\src\Animation\MotionMatching\MotionMatcher.cpp ..\src\Animation\MotionMatching\MotionController.cpp ..\src\Input\DualSense.cpp ..\src\Input\DualShock.cpp ..\src\Audio\DualSenseAudio.cpp ..\src\Audio\AudioSystem.cpp ..\ThirdParty\Libraries\EngineDependencies\ufbx.c ..\ThirdParty\Libraries\EngineDependencies\lua54\lua-5.4.7\src\onelua.c ..\src\Networking\BitWriter.cpp ..\src\Networking\BitReader.cpp ..\src\Networking\Packet.cpp ..\src\Networking\NetworkSocket.cpp ..\src\Networking\NetworkConnection.cpp ..\src\Networking\NetworkObject.cpp ..\src\Networking\NetworkReplication.cpp ..\src\Networking\ServerAntiCheat.cpp ..\src\Networking\ClientAntiCheat.cpp ..\src\Networking\NetworkServer.cpp ..\src\Networking\NetworkClient.cpp ..\src\Networking\MultiplayerManager.cpp ..\src\Scene\SceneNode.cpp ..\src\Scene\SceneGraph.cpp ..\src\Script\ScriptSystem.cpp ..\src\Script\NativeScriptSystem.cpp ..\src\AI\NavMesh.cpp ..\src\AI\NavAgent.cpp ..\src\AI\NavigationSystem.cpp ..\src\VFX\ParticleEmitter.cpp ..\src\VFX\ParticleSystem.cpp ..\src\Terrain\TerrainSystem.cpp ..\src\PostProcess\PostProcessSystem.cpp ..\src\Asset\AssetRegistry.cpp ..\src\Prefab\Prefab.cpp ..\src\Prefab\PrefabSystem.cpp ..\src\Debug\Profiler.cpp ..\src\Debug\DebugConsole.cpp ..\src\Input\InputMapping.cpp
 
 for %%f in (%SOURCES%) do (
     if not exist %%f (
@@ -356,7 +367,7 @@ if "%PLATFORM_TYPE%"=="EPIC" (
     set PLATFORM_DELAYLOAD=
 )
 
-cl.exe /nologo /MP4 /bigobj /Zm300 /EHsc /W3 /utf-8 /DNDEBUG %MODE_DEFINE% /DWIN32_LEAN_AND_MEAN /D_SILENCE_ALL_CXX17_DEPRECATION_WARNINGS /MD /O2 /std:c++20 /DUNICODE /D_UNICODE /I.. /I..\src /I..\src\Core /I..\src\Editor /I..\src\RayTracing /I..\src\Renderer /I..\src\Input /I..\src\Audio /I..\src\Storage /I..\src\Sequencer /I..\ThirdParty\Libraries\EngineDependencies /I..\ThirdParty\Libraries\EngineDependencies\lua54\lua-5.4.7\src /I..\src\imgui /I..\ThirdParty\NVIDIA\streamline-sdk-v2.14.1\include /I..\ThirdParty\Microsoft\AgilitySDK-1.621.0\build\native\include /I..\ThirdParty\Microsoft\DXC-1.10.2611.19\build\native\include /I..\ThirdParty\Microsoft\DirectX-Headers-1.621.0\include /I..\ThirdParty\AMD\FidelityFX-SDK-v1.1.4\sdk\include\FidelityFX /I..\ThirdParty\AMD\FidelityFX-SDK-v1.1.4\sdk\include\FidelityFX\gpu /I..\ThirdParty\Intel\XeSS_SDK_3.0.2\inc /I..\ThirdParty\Intel\XeSS_SDK_3.0.2\inc\xess /I..\ThirdParty\Intel\XeSS_SDK_3.0.2\inc\xess_fg /I..\ThirdParty\Intel\XeSS_SDK_3.0.2\inc\xell /I..\ThirdParty\Microsoft\DirectStorage\sdk-package-1.4.0\native\include /I..\ThirdParty\NVIDIA\PhysX\physx\include /I..\ThirdParty\Microsoft\WebView2-1.0.4370.26\build\native\include /I..\ThirdParty\Discord\discord_social_sdk\include %PLATFORM_INC% /Fe"Idontknow.pending.exe" %SOURCES% ..\src\imgui\*.cpp d3d12.lib dxgi.lib user32.lib comdlg32.lib d3dcompiler.lib ..\ThirdParty\Microsoft\DXC-1.10.2611.19\build\native\lib\x64\dxcompiler.lib bcrypt.lib wintrust.lib crypt32.lib hid.lib setupapi.lib cfgmgr32.lib xinput.lib ole32.lib advapi32.lib ws2_32.lib shlwapi.lib iphlpapi.lib ..\ThirdParty\Microsoft\WebView2-1.0.4370.26\build\native\x64\WebView2Loader.dll.lib ..\ThirdParty\NVIDIA\streamline-sdk-v2.14.1\lib\x64\sl.interposer.lib ..\ThirdParty\Intel\XeSS_SDK_3.0.2\lib\libxess.lib ..\ThirdParty\Intel\XeSS_SDK_3.0.2\lib\libxess_fg.lib ..\ThirdParty\Intel\XeSS_SDK_3.0.2\lib\libxell.lib ..\ThirdParty\Intel\XeSS_SDK_3.0.2\lib\libxess_dx11.lib ..\ThirdParty\Microsoft\DirectStorage\sdk-package-1.4.0\native\lib\x64\dstorage.lib ..\ThirdParty\NVIDIA\PhysX\Lib\bin\win.x86_64.vc143.md\release\PhysX.lib ..\ThirdParty\NVIDIA\PhysX\Lib\bin\win.x86_64.vc143.md\release\PhysXCommon.lib ..\ThirdParty\NVIDIA\PhysX\Lib\bin\win.x86_64.vc143.md\release\PhysXExtensions_static.lib ..\ThirdParty\NVIDIA\PhysX\Lib\bin\win.x86_64.vc143.md\release\PhysXVehicle_static.lib ..\ThirdParty\NVIDIA\PhysX\Lib\bin\win.x86_64.vc143.md\release\PhysXFoundation.lib ..\ThirdParty\NVIDIA\PhysX\Lib\bin\win.x86_64.vc143.md\release\PhysXPvdSDK_static.lib ..\ThirdParty\NVIDIA\PhysX\Lib\bin\win.x86_64.vc143.md\release\PhysXCharacterKinematic_static.lib ..\ThirdParty\Discord\discord_social_sdk\lib\release\discord_partner_sdk.lib %PLATFORM_LIB% /link /MANIFEST:EMBED /MANIFESTINPUT:..\src\Core\app.manifest /DYNAMICBASE /HIGHENTROPYVA /NXCOMPAT %PLATFORM_DELAYLOAD% /DELAYLOAD:sl.interposer.dll /DELAYLOAD:libxess.dll /DELAYLOAD:libxess_fg.dll /DELAYLOAD:libxell.dll /DELAYLOAD:libxess_dx11.dll /DELAYLOAD:dstorage.dll /DELAYLOAD:dstoragecore.dll /DELAYLOAD:dxcompiler.dll /DELAYLOAD:WebView2Loader.dll /DELAYLOAD:PhysX.dll /DELAYLOAD:PhysXCommon.dll /DELAYLOAD:PhysXFoundation.dll /DELAYLOAD:discord_partner_sdk.dll /ignore:4199 delayimp.lib > build_log.txt 2>&1
+cl.exe /nologo /MP4 /bigobj /Zm300 /EHsc /W3 /utf-8 /DNDEBUG %MODE_DEFINE% /DWIN32_LEAN_AND_MEAN /D_SILENCE_ALL_CXX17_DEPRECATION_WARNINGS /MD /O2 /std:c++20 /DUNICODE /D_UNICODE /I.. /I..\src /I..\src\Core /I..\src\Editor /I..\src\RayTracing /I..\src\Renderer /I..\src\Input /I..\src\Audio /I..\src\Storage /I..\src\Sequencer /I..\ThirdParty\Libraries\EngineDependencies /I..\ThirdParty\Libraries\EngineDependencies\lua54\lua-5.4.7\src /I..\src\imgui /I..\ThirdParty\NVIDIA\streamline-sdk-v2.14.1\include /I..\ThirdParty\Microsoft\AgilitySDK-1.621.0\build\native\include /I..\ThirdParty\Microsoft\DXC-1.10.2611.19\build\native\include /I..\ThirdParty\Microsoft\DirectX-Headers-1.621.0\include /I..\ThirdParty\AMD\FidelityFX-SDK-v1.1.4\sdk\include\FidelityFX /I..\ThirdParty\AMD\FidelityFX-SDK-v1.1.4\sdk\include\FidelityFX\gpu /I..\ThirdParty\Intel\XeSS_SDK_3.0.2\inc /I..\ThirdParty\Intel\XeSS_SDK_3.0.2\inc\xess /I..\ThirdParty\Intel\XeSS_SDK_3.0.2\inc\xess_fg /I..\ThirdParty\Intel\XeSS_SDK_3.0.2\inc\xell /I..\ThirdParty\Microsoft\DirectStorage\sdk-package-1.4.0\native\include /I..\ThirdParty\NVIDIA\PhysX\physx\include /I..\ThirdParty\Microsoft\WebView2-1.0.4370.26\build\native\include /I..\ThirdParty\Discord\discord_social_sdk\include %PLATFORM_INC% /Fe"Idontknow.pending.exe" %SOURCES% ..\src\imgui\*.cpp d3d12.lib dxgi.lib user32.lib comdlg32.lib d3dcompiler.lib ..\ThirdParty\NVIDIA\streamline-sdk-v2.14.1\external\nvapi\amd64\nvapi64.lib ..\ThirdParty\Microsoft\DXC-1.10.2611.19\build\native\lib\x64\dxcompiler.lib bcrypt.lib wintrust.lib crypt32.lib hid.lib setupapi.lib cfgmgr32.lib xinput.lib ole32.lib advapi32.lib ws2_32.lib shlwapi.lib iphlpapi.lib ..\ThirdParty\Microsoft\WebView2-1.0.4370.26\build\native\x64\WebView2Loader.dll.lib ..\ThirdParty\NVIDIA\streamline-sdk-v2.14.1\lib\x64\sl.interposer.lib ..\ThirdParty\Intel\XeSS_SDK_3.0.2\lib\libxess.lib ..\ThirdParty\Intel\XeSS_SDK_3.0.2\lib\libxess_fg.lib ..\ThirdParty\Intel\XeSS_SDK_3.0.2\lib\libxell.lib ..\ThirdParty\Intel\XeSS_SDK_3.0.2\lib\libxess_dx11.lib ..\ThirdParty\Microsoft\DirectStorage\sdk-package-1.4.0\native\lib\x64\dstorage.lib ..\ThirdParty\NVIDIA\PhysX\Lib\bin\win.x86_64.vc143.md\release\PhysX.lib ..\ThirdParty\NVIDIA\PhysX\Lib\bin\win.x86_64.vc143.md\release\PhysXCommon.lib ..\ThirdParty\NVIDIA\PhysX\Lib\bin\win.x86_64.vc143.md\release\PhysXExtensions_static.lib ..\ThirdParty\NVIDIA\PhysX\Lib\bin\win.x86_64.vc143.md\release\PhysXVehicle_static.lib ..\ThirdParty\NVIDIA\PhysX\Lib\bin\win.x86_64.vc143.md\release\PhysXFoundation.lib ..\ThirdParty\NVIDIA\PhysX\Lib\bin\win.x86_64.vc143.md\release\PhysXPvdSDK_static.lib ..\ThirdParty\NVIDIA\PhysX\Lib\bin\win.x86_64.vc143.md\release\PhysXCharacterKinematic_static.lib ..\ThirdParty\Discord\discord_social_sdk\lib\release\discord_partner_sdk.lib %PLATFORM_LIB% /link /MANIFEST:EMBED /MANIFESTINPUT:..\src\Core\app.manifest /DYNAMICBASE /HIGHENTROPYVA /NXCOMPAT %PLATFORM_DELAYLOAD% /DELAYLOAD:sl.interposer.dll /DELAYLOAD:libxess.dll /DELAYLOAD:libxess_fg.dll /DELAYLOAD:libxell.dll /DELAYLOAD:libxess_dx11.dll /DELAYLOAD:dstorage.dll /DELAYLOAD:dstoragecore.dll /DELAYLOAD:dxcompiler.dll /DELAYLOAD:WebView2Loader.dll /DELAYLOAD:PhysX.dll /DELAYLOAD:PhysXCommon.dll /DELAYLOAD:PhysXFoundation.dll /DELAYLOAD:discord_partner_sdk.dll /ignore:4199 delayimp.lib > build_log.txt 2>&1
 if errorlevel 1 (
     echo Compilation FAILED!
     powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0tools\Build\CleanBuildOutput.ps1" -BuildDirectory "%CD%"
@@ -732,7 +743,7 @@ echo [2/2] Compiling and Linking native Apple Silicon Mach-O binary (Release - M
 
 set MACOS_SOURCES=..\src\Core\main.cpp ..\src\Core\Application.cpp ..\src\Core\Window.cpp ..\src\Upscaling\XeSS\XeSSSystem.cpp ..\src\Storage\DirectStorage\DirectStorageSystem.cpp ..\src\Platform\PlatformUtils.cpp ..\src\Storage\PakCompression.cpp ..\src\Renderer\ModelLoader.cpp ..\src\Renderer\Camera.cpp ..\src\Renderer\CameraSystem.cpp ..\src\Core\Timer.cpp ..\src\Renderer\TextureStreamer.cpp ..\src\Renderer\Texture.cpp ..\src\Sequencer\Sequencer.cpp ..\src\Security\SecuritySystem.cpp ..\src\Security\MBAObfuscator.cpp ..\src\Security\VirtualMachine.cpp ..\src\Security\HardwareID.cpp ..\src\Security\LicenseSystem.cpp ..\src\Rain\RainSystem.cpp ..\src\Rain\WeatherSystem.cpp ..\src\Physics\PhysicsSystem.cpp ..\src\Physics\ClothSystem.cpp ..\src\Physics\HairSystem.cpp ..\src\Physics\CharacterController.cpp ..\src\UI\WebMenuSystem.cpp ..\src\UI\ContentBrowser.cpp ..\src\Level\LevelSystem.cpp ..\src\Storage\SaveSystem.cpp ..\src\Steam\SteamSystem.cpp ..\src\Epic\EpicSystem.cpp ..\src\Discord\DiscordSystem.cpp ..\src\Animation\SkinnedMesh.cpp ..\src\Animation\CharacterAsset.cpp ..\src\Animation\AnimationSystem.cpp ..\src\Animation\BoneClassifierAI.cpp ..\src\Animation\BoneMappingWindow.cpp ..\src\Animation\Ozz\OzzRuntime.cpp ..\src\Animation\Ozz\OzzSerializer.cpp ..\src\Animation\Ozz\OzzImporter.cpp ..\src\Animation\MotionMatching\MotionDatabase.cpp ..\src\Animation\MotionMatching\MotionTrajectory.cpp ..\src\Animation\MotionMatching\MotionMatcher.cpp ..\src\Animation\MotionMatching\MotionController.cpp ..\src\Input\DualSense.cpp ..\src\Input\DualShock.cpp ..\src\Audio\DualSenseAudio.cpp ..\src\Audio\AudioSystem.cpp ..\src\Networking\BitWriter.cpp ..\src\Networking\BitReader.cpp ..\src\Networking\Packet.cpp ..\src\Networking\NetworkSocket.cpp ..\src\Networking\NetworkConnection.cpp ..\src\Networking\NetworkObject.cpp ..\src\Networking\NetworkReplication.cpp ..\src\Networking\ServerAntiCheat.cpp ..\src\Networking\ClientAntiCheat.cpp ..\src\Networking\NetworkServer.cpp ..\src\Networking\NetworkClient.cpp ..\src\Networking\MultiplayerManager.cpp ..\src\Scene\SceneNode.cpp ..\src\Scene\SceneGraph.cpp ..\src\Script\ScriptSystem.cpp ..\src\AI\NavMesh.cpp ..\src\AI\NavAgent.cpp ..\src\AI\NavigationSystem.cpp ..\src\VFX\ParticleEmitter.cpp ..\src\VFX\ParticleSystem.cpp ..\src\Terrain\TerrainSystem.cpp ..\src\PostProcess\PostProcessSystem.cpp ..\src\Asset\AssetRegistry.cpp ..\src\Prefab\Prefab.cpp ..\src\Prefab\PrefabSystem.cpp ..\src\Debug\Profiler.cpp ..\src\Debug\DebugConsole.cpp ..\src\Input\InputMapping.cpp ..\src\Platform\macOS\MacWindow.mm ..\src\Renderer\Metal\Renderer_macOS.mm ..\src\Renderer\Metal\MetalRendererBackend.mm ..\src\Renderer\Metal\MetalDevice.mm ..\src\Renderer\Metal\MetalBuffer.mm ..\src\Renderer\Metal\MetalTexture.mm ..\src\Renderer\Metal\MetalPipeline.mm ..\src\Upscaling\MetalFX\MetalFXSystem.mm ..\src\RayTracing\Metal\MetalRayTracing.mm obj\ufbx.o obj\lua.o
 
-%ZIG_EXE% c++ -target aarch64-macos.13.0-none -isysroot %SDK_PATH% -isystem %SDK_PATH%\usr\include -F %SDK_PATH%\System\Library\Frameworks -L %SDK_PATH%\usr\lib -framework Cocoa -framework Metal -framework MetalKit -framework MetalFX -framework QuartzCore -framework Foundation -framework CoreGraphics -framework IOKit -framework GameController -framework AudioToolbox -lobjc -fobjc-arc -Wno-deprecated-declarations -Wno-availability -Wno-elaborated-enum-base -O2 -std=c++20 -DMYENGINE_MACOS=1 -D_MYENGINE_MACOS=1 -DENGINE_RELEASE=1 -I..\src -I..\src\Core -I..\src\Renderer -I..\src\Input -I..\src\Audio -I..\src\Storage -I..\src\Sequencer -I..\ThirdParty\Libraries\EngineDependencies -I..\src\Platform\WindowsCompat -I..\src\imgui -I..\src\Platform\DirectXMath -I..\ThirdParty\NVIDIA\PhysX\physx\include -I..\ThirdParty\Valve\steamworks_sdk_165\sdk\public -I..\ThirdParty\Discord\discord_social_sdk\include %MACOS_SOURCES% -o Idontknow.app\Contents\MacOS\Idontknow > build_log.txt 2>&1
+%ZIG_EXE% c++ -target aarch64-macos.13.0-none -isysroot %SDK_PATH% -isystem %SDK_PATH%\usr\include -F %SDK_PATH%\System\Library\Frameworks -L %SDK_PATH%\usr\lib -framework Cocoa -framework Metal -framework MetalKit -framework MetalFX -framework QuartzCore -framework Foundation -framework CoreGraphics -framework IOKit -framework GameController -framework AudioToolbox -lobjc -fobjc-arc -Wno-deprecated-declarations -Wno-availability -Wno-elaborated-enum-base -O2 -std=c++20 -DIDONTKNOW_MACOS=1 -D_IDONTKNOW_MACOS=1 -DENGINE_RELEASE=1 -I..\src -I..\src\Core -I..\src\Renderer -I..\src\Input -I..\src\Audio -I..\src\Storage -I..\src\Sequencer -I..\ThirdParty\Libraries\EngineDependencies -I..\src\Platform\WindowsCompat -I..\src\imgui -I..\src\Platform\DirectXMath -I..\ThirdParty\NVIDIA\PhysX\physx\include -I..\ThirdParty\Valve\steamworks_sdk_165\sdk\public -I..\ThirdParty\Discord\discord_social_sdk\include %MACOS_SOURCES% -o Idontknow.app\Contents\MacOS\Idontknow > build_log.txt 2>&1
 
 if errorlevel 1 (
     echo macOS Client Compilation FAILED!
@@ -797,3 +808,18 @@ exit /b %errorlevel%
 :BUILD_DEFAULT_PROJECT_EPIC
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0tools\Build\BuildProject.ps1" -ProjectFile "%~dp0Projects\Test\Test.idkp" -Platform epic
 exit /b %errorlevel%
+
+:: Sets LOCAL_SDK_ROOT and LOCAL_SDK_VERSION when the given folder holds a complete SDK.
+:FIND_WINDOWS_SDK
+if defined LOCAL_SDK_VERSION exit /b 0
+if "%~1"=="" exit /b 0
+set "SDK_CANDIDATE=%~1"
+if "!SDK_CANDIDATE:~-1!"=="\" set "SDK_CANDIDATE=!SDK_CANDIDATE:~0,-1!"
+if not exist "!SDK_CANDIDATE!\Include" exit /b 0
+for /f "delims=" %%V in ('dir /b /ad /o-n "!SDK_CANDIDATE!\Include\10.*" 2^>nul') do (
+    if not defined LOCAL_SDK_VERSION if exist "!SDK_CANDIDATE!\Include\%%V\um\Windows.h" if exist "!SDK_CANDIDATE!\Include\%%V\ucrt\crtdbg.h" if exist "!SDK_CANDIDATE!\Lib\%%V\um\x64\kernel32.lib" if exist "!SDK_CANDIDATE!\Lib\%%V\ucrt\x64\ucrt.lib" (
+        set "LOCAL_SDK_ROOT=!SDK_CANDIDATE!"
+        set "LOCAL_SDK_VERSION=%%V"
+    )
+)
+exit /b 0

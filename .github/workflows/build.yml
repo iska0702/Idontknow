@@ -1,5 +1,5 @@
 
-name: MyEngine Build
+name: Idontknow Build
 
 on:
   workflow_dispatch:
@@ -63,6 +63,6 @@ jobs:
       - name: Upload Editor
         uses: actions/upload-artifact@v4
         with:
-          name: MyEngine-Editor-Windows
+          name: Idontknow-Editor-Windows
           path: EditorBuild/Idontknow.exe
           if-no-files-found: error

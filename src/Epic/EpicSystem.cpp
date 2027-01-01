@@ -150,17 +150,16 @@ void EpicSystem::LaunchEpicLauncher() {
     LOG("EpicSystem: Opening Epic Games Launcher...");
     HINSTANCE hRes = ShellExecuteA(NULL, "open", "com.epicgames.launcher://apps", NULL, NULL, SW_SHOWNORMAL);
     if ((INT_PTR)hRes <= 32) {
-        const char* potentialPaths[] = {
-            "C:\\Program Files (x86)\\Epic Games\\Launcher\\Portal\\Binaries\\Win64\\EpicGamesLauncher.exe",
-            "C:\\Program Files\\Epic Games\\Launcher\\Portal\\Binaries\\Win64\\EpicGamesLauncher.exe",
-            "D:\\Program Files (x86)\\Epic Games\\Launcher\\Portal\\Binaries\\Win64\\EpicGamesLauncher.exe",
-            "D:\\Epic Games\\Launcher\\Portal\\Binaries\\Win64\\EpicGamesLauncher.exe"
-        };
         bool launched = false;
-        for (const char* p : potentialPaths) {
+        for (const wchar_t* variable : { L"ProgramFiles(x86)", L"ProgramFiles", L"ProgramW6432" }) {
+            wchar_t programFiles[MAX_PATH] = {};
+            const DWORD length = GetEnvironmentVariableW(variable, programFiles, MAX_PATH);
+            if (length == 0 || length >= MAX_PATH) continue;
+            const std::filesystem::path launcher = std::filesystem::path(programFiles) /
+                L"Epic Games\\Launcher\\Portal\\Binaries\\Win64\\EpicGamesLauncher.exe";
             std::error_code ec;
-            if (std::filesystem::exists(p, ec)) {
-                ShellExecuteA(NULL, "open", p, NULL, NULL, SW_SHOWNORMAL);
+            if (std::filesystem::exists(launcher, ec)) {
+                ShellExecuteW(NULL, L"open", launcher.c_str(), NULL, NULL, SW_SHOWNORMAL);
                 launched = true;
                 break;
             }

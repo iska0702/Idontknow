@@ -126,7 +126,7 @@ void PS4Window::SetDisplayMode(int width, int height, const std::string&) {
 
 bool PS4Window::InitFlipQueue() {
 #if defined(ENGINE_PLATFORM_PS4) || defined(__PS4__) || defined(__ORBIS__)
-    int rc = sceKernelCreateEqueue(&m_flipQueue, "MyEngine PS4 FlipQueue");
+    int rc = sceKernelCreateEqueue(&m_flipQueue, "Idontknow PS4 FlipQueue");
     if (rc < 0) return false;
 
     rc = sceVideoOutAddFlipEvent(m_flipQueue, m_videoHandle, nullptr);

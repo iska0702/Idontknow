@@ -5,13 +5,18 @@ endif()
 include("${CMAKE_CURRENT_LIST_DIR}/ClientSources.cmake")
 set(WINDOWS_CLIENT_SOURCES ${CLIENT_COMMON_SOURCES}
     src/Renderer/Renderer.cpp
+    ThirdParty/Libraries/meshoptimizer/allocator.cpp
+    ThirdParty/Libraries/meshoptimizer/simplifier.cpp
+    ThirdParty/Libraries/meshoptimizer/indexgenerator.cpp
+    ThirdParty/Libraries/meshoptimizer/vfetchoptimizer.cpp
     src/RayTracing/DXR/DXRSystem.cpp
     src/Upscaling/DLSS/DLSSSystem.cpp
     src/Script/NativeScriptSystem.cpp)
 file(GLOB IMGUI_SOURCES CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/src/imgui/*.cpp")
 add_executable(Idontknow WIN32 ${WINDOWS_CLIENT_SOURCES} ${IMGUI_SOURCES})
-option(MYENGINE_EDITOR "Build editor features" ON)
-if(MYENGINE_EDITOR)
+target_link_libraries(Idontknow PRIVATE "${CMAKE_SOURCE_DIR}/ThirdParty/NVIDIA/streamline-sdk-v2.14.1/external/nvapi/amd64/nvapi64.lib")
+option(IDONTKNOW_EDITOR "Build editor features" ON)
+if(IDONTKNOW_EDITOR)
     target_compile_definitions(Idontknow PRIVATE ENGINE_EDITOR=1)
     add_custom_command(TARGET Idontknow POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:Idontknow>/ScriptSDK"
@@ -21,15 +26,15 @@ if(MYENGINE_EDITOR)
 else()
     target_compile_definitions(Idontknow PRIVATE ENGINE_RELEASE=1)
 endif()
-option(MYENGINE_ENABLE_STEAM "Enable Steamworks integration" OFF)
-if(MYENGINE_ENABLE_STEAM)
+option(IDONTKNOW_ENABLE_STEAM "Enable Steamworks integration" OFF)
+if(IDONTKNOW_ENABLE_STEAM)
     target_compile_definitions(Idontknow PRIVATE ENGINE_PLATFORM_STEAM=1)
-    set(MYENGINE_PACKAGE_PLATFORM STEAM)
+    set(IDONTKNOW_PACKAGE_PLATFORM STEAM)
     target_link_libraries(Idontknow PRIVATE "${CMAKE_SOURCE_DIR}/ThirdParty/Valve/steamworks_sdk_165/sdk/redistributable_bin/win64/steam_api64.lib")
     target_link_options(Idontknow PRIVATE /DELAYLOAD:steam_api64.dll)
 else()
     target_compile_definitions(Idontknow PRIVATE ENGINE_PLATFORM_STANDALONE=1)
-    set(MYENGINE_PACKAGE_PLATFORM STANDALONE)
+    set(IDONTKNOW_PACKAGE_PLATFORM STANDALONE)
 endif()
 target_compile_definitions(Idontknow PRIVATE WIN32_LEAN_AND_MEAN UNICODE _UNICODE _SILENCE_ALL_CXX17_DEPRECATION_WARNINGS)
 target_compile_options(Idontknow PRIVATE /bigobj /EHsc /utf-8 /W3 /MP4)
@@ -62,7 +67,7 @@ target_include_directories(Idontknow PRIVATE
 )
 add_custom_command(TARGET Idontknow POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E env --unset=LIB powershell -NoProfile -ExecutionPolicy Bypass -File
-        "${CMAKE_SOURCE_DIR}/cmake/PackageWindows.ps1" -OutputDirectory "$<TARGET_FILE_DIR:Idontknow>" -Platform "${MYENGINE_PACKAGE_PLATFORM}"
+        "${CMAKE_SOURCE_DIR}/cmake/PackageWindows.ps1" -OutputDirectory "$<TARGET_FILE_DIR:Idontknow>" -Platform "${IDONTKNOW_PACKAGE_PLATFORM}"
     VERBATIM)
 target_link_libraries(Idontknow PRIVATE
     "d3d12.lib"

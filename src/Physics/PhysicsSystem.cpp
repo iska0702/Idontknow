@@ -20,6 +20,16 @@ namespace EnginePhysics {
 
 #include "Vehicle.inl"
 
+// The default filter never requests CCD contacts, so fast bodies pass through walls.
+static physx::PxFilterFlags SimulationFilter(physx::PxFilterObjectAttributes attributes0, physx::PxFilterData data0,
+    physx::PxFilterObjectAttributes attributes1, physx::PxFilterData data1, physx::PxPairFlags& pairFlags,
+    const void* constantBlock, physx::PxU32 constantBlockSize) {
+    const auto result = physx::PxDefaultSimulationFilterShader(attributes0, data0, attributes1, data1, pairFlags, constantBlock, constantBlockSize);
+    if (!physx::PxFilterObjectIsTrigger(attributes0) && !physx::PxFilterObjectIsTrigger(attributes1))
+        pairFlags |= physx::PxPairFlag::eDETECT_CCD_CONTACT;
+    return result;
+}
+
 void PhysicsSystem::StepWater(float dt) {
     using namespace physx;
     auto& water = WaterSimulation::Get();
@@ -125,7 +135,7 @@ bool PhysicsSystem::Initialize(Renderer* renderer) {
     physx::PxSceneDesc sceneDesc(m_physics->getTolerancesScale());
     sceneDesc.gravity = physx::PxVec3(0.0f, -9.81f, 0.0f);
     sceneDesc.cpuDispatcher = m_dispatcher;
-    sceneDesc.filterShader = physx::PxDefaultSimulationFilterShader;
+    sceneDesc.filterShader = SimulationFilter;
     sceneDesc.flags |= physx::PxSceneFlag::eENABLE_CCD;
     sceneDesc.flags |= physx::PxSceneFlag::eENABLE_PCM;
 
@@ -350,6 +360,12 @@ void PhysicsSystem::RemoveActorForModel(uint32_t modelId) {
         }
         m_actors.erase(it);
     }
+}
+
+void PhysicsSystem::ReleaseGrabbedBody(const physx::PxRigidActor* actor) {
+    if (!actor || m_grabbedActor != actor) return;
+    m_grabbedActor = nullptr;
+    m_grabberActive = false;
 }
 
 void PhysicsSystem::ClearAllActors() {
@@ -689,7 +705,8 @@ if (model.visible && model.hasCollision) {
     for (auto& dynModel : dynModels) {
         if (dynModel.visible && dynModel.hasCollision) {
             auto it = m_actors.find(dynModel.modelId);
-            if (it == m_actors.end() && m_colliderStatus.find(dynModel.modelId) == m_colliderStatus.end()) {
+            if (it == m_actors.end() && m_colliderStatus.find(dynModel.modelId) == m_colliderStatus.end() &&
+                !EngineAnim::Ragdoll::Owns(dynModel.modelId)) {
                 CreateActorForModel(dynModel.modelId, true, dynModel.name, dynModel.position, dynModel.rotation, dynModel.scale,
                                     dynModel.physicsBodyType == 0 ? BodyType::Static : (BodyType)dynModel.physicsBodyType, (ShapeType)dynModel.physicsShapeType,
                                     dynModel.physicsMass, dynModel.physicsFriction, dynModel.physicsRestitution,

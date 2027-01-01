@@ -11,7 +11,7 @@ namespace EngineLog {
 inline std::atomic<bool> closeRequested{false};
 inline bool Verbose() {
 #if defined(_WIN32)
-    static bool enabled=GetEnvironmentVariableW(L"MYENGINE_RENDER_TRACE",nullptr,0)>0;
+    static bool enabled=GetEnvironmentVariableW(L"IDONTKNOW_RENDER_TRACE",nullptr,0)>0;
     return enabled;
 #else
     return false;

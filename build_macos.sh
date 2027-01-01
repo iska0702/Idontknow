@@ -2,12 +2,12 @@
 set -e
 
 # ==============================================================================
-# MyEngine - Apple Silicon (macOS) Build Script
+# Idontknow - Apple Silicon (macOS) Build Script
 # Targets: Apple Silicon (M1/M2/M3/M4+) natively using Metal, MetalKit & MetalFX
 # ==============================================================================
 
 echo "========================================================================"
-echo " Building MyEngine for macOS (Apple Silicon arm64)"
+echo " Building Idontknow for macOS (Apple Silicon arm64)"
 echo " Metal Backend + MetalFX + MSL Shaders + Cocoa Windowing"
 echo "========================================================================"
 
@@ -48,8 +48,8 @@ cmake --build "${BUILD_DIR}" --config Release -j "${NCPU}"
 echo ""
 echo "========================================================================"
 echo " Build SUCCESSFUL!"
-echo " Output App Bundle: ${BUILD_DIR}/MyEngine.app"
+echo " Output App Bundle: ${BUILD_DIR}/Idontknow.app"
 echo " To run the engine:"
-echo "   open ${BUILD_DIR}/MyEngine.app"
-echo "   or: ${BUILD_DIR}/MyEngine.app/Contents/MacOS/MyEngine"
+echo "   open ${BUILD_DIR}/Idontknow.app"
+echo "   or: ${BUILD_DIR}/Idontknow.app/Contents/MacOS/Idontknow"
 echo "========================================================================"

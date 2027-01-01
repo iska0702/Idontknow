@@ -24,7 +24,7 @@
 namespace EngineSecurity {
 
 // Obfuscated string constants (decoded on stack via rolling MBA operations)
-static const uint8_t s_encLicenseMagic[] = { 0xc7, 0x88, 0x5d, 0x11, 0xe1, 0xb2, 0x78, 0x32, 0x81, 0x56, 0x6, 0xa6 };
+static const uint8_t s_encLicenseMagic[] = { 0xc3, 0x95, 0x53, 0x11, 0xf1, 0xb2, 0x78, 0x32, 0x81, 0x56, 0x6, 0xa6 };
 static const uint8_t s_encLicenseFile[]  = { 0x2e, 0xe0, 0xb3, 0x72, 0x30, 0xd6, 0x89, 0x1d, 0x16, 0xa8, 0x6b };
 
 #pragma pack(push, 1)
@@ -39,7 +39,7 @@ struct LicensePayload {
 };
 
 struct LicenseContainer {
-    char           magic[16]; // "MYENG_LIC_V1"
+    char           magic[16]; // "IDKNW_LIC_V1"
     uint32_t       payloadSize;
     LicensePayload payload;
     uint8_t        signature[32]; // HMAC-SHA256
@@ -125,7 +125,7 @@ bool LicenseSystem::GenerateLicenseFile(const std::string& targetHwid,
 
     container.payload.hwidHash = MBAObfuscator::RollingHash((const uint8_t*)hwid.data(), hwid.size());
     strncpy(container.payload.boundHwid, hwid.c_str(), sizeof(container.payload.boundHwid) - 1);
-    strncpy(container.payload.productName, "MyEngine Enterprise Retail", sizeof(container.payload.productName) - 1);
+    strncpy(container.payload.productName, "Idontknow Enterprise Retail", sizeof(container.payload.productName) - 1);
     strncpy(container.payload.licensee, "Registered Studio User", sizeof(container.payload.licensee) - 1);
 
     container.payload.issueTimestamp = (uint64_t)std::chrono::duration_cast<std::chrono::seconds>(
@@ -185,7 +185,7 @@ LicenseStatus LicenseSystem::ValidateLicense() {
         // In Development/Editor mode: automatically provision in memory without creating loose license.lic
         m_info.status = LicenseStatus::Valid;
         m_info.boundHwid = m_info.currentHwid;
-        m_info.productName = "MyEngine Dev Edition (Auto-Activated)";
+        m_info.productName = "Idontknow Dev Edition (Auto-Activated)";
         m_info.licensee = "Local Developer";
         m_info.isPerpetual = true;
         m_info.statusMessage = "Auto-generated developer license successfully verified.";

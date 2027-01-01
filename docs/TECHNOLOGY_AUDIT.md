@@ -7,7 +7,7 @@ DLSS-G реализован с proxy swapchain, HUD-less/UI buffers и синх�
 Ниже сохранён первоначальный аудит, проведённый **до** этих изменений. Его утверждения о spatial FSR, неподключённых FG/RR, отсутствующих latency markers и незадействованном DirectStorage описывают прежнее состояние.
 
 ---
-# Аудит технологий MyEngine — 18.10.2026
+# Аудит технологий Idontknow — 18.10.2026
 
 Проверяется Windows x64 / DirectX 12 на NVIDIA GeForce RTX 3060. Здесь «SDK лежит в ThirdParty», «устройство поддерживает функцию», «SDK успешно обработал кадр» и «функция подключена к игровому конвейеру» — разные статусы. Установка свежей DLL сама по себе не реализует технологию.
 
@@ -72,14 +72,14 @@ Streamline 2.14.1.0; nvngx_dlss / dlssd / dlssg 310.9.1.0; XeSS SR libxess 2.0.2
 
 - tools/Graphics/DirectStorageProbe.cpp: отдельный D3D12/DirectStorage тест. Явно загружает поставляемый core, создаёт очередь, читает 16384 байта и сравнивает с исходными данными. Лог: Diagnostics/directstorage-probe.txt.
 - tools/Diagnostics/AuditTechnologies.ps1 -IncludeExtended: последовательные проверки Editor; отчёты вне папок запуска, таблица Diagnostics/technology-audit.csv.
-- MYENGINE_D3D12_DEBUG=1 включает проверку ресурсов D3D12. Предупреждения пишутся в %LOCALAPPDATA%/MyEngine/Diagnostics/Editor/gpu_validation.log.
+- IDONTKNOW_D3D12_DEBUG=1 включает проверку ресурсов D3D12. Предупреждения пишутся в %LOCALAPPDATA%/Idontknow/Diagnostics/Editor/gpu_validation.log.
 - CTest: локальные проверки сети, преобразований DXR, ввода, физики/персонажа, сериализации и хранения.
 
 Дополнительные уточнения: в фактических тестовых запусках включены SSAO, SSGI и volumetric fog (это отражено в graphics-строке снимка). Legacy-подписи коэффициентов Quality/Balanced в UI не заменяют ответ SDK: например, XeSS Quality на этой версии runtime выбрал 753x424 для 1280x720, тогда как DLSS Quality выбрал 853x480. Апскейлеры реально используют размеры, полученные от SDK.
 
 Проверка импортов Editor EXE подтвердила отсутствие Steam/EOS в standalone. Присутствуют D3D12, Streamline, XeSS/XeFG/XeLL, DirectStorage, PhysX и Discord; delay-import/наличие библиотеки всё равно не доказывает использование каждой функции.
 
-Ограничение D3D12 validation: переменная MYENGINE_D3D12_DEBUG была включена при матрице, однако отдельный вызов D3D12GetDebugInterface вернул 0x887A002D (DXGI_ERROR_SDK_COMPONENT_MISSING). Debug layer на этой машине отсутствует, D3D12SDKLayers не был загружен. Поэтому отсутствие gpu_validation.log нельзя считать доказательством валидации всех resource barriers. Исправления переходов проверены по коду, запуску, результатам SDK и снимкам; повторная полноценная D3D12 debug-layer проверка остаётся ограничением среды.
+Ограничение D3D12 validation: переменная IDONTKNOW_D3D12_DEBUG была включена при матрице, однако отдельный вызов D3D12GetDebugInterface вернул 0x887A002D (DXGI_ERROR_SDK_COMPONENT_MISSING). Debug layer на этой машине отсутствует, D3D12SDKLayers не был загружен. Поэтому отсутствие gpu_validation.log нельзя считать доказательством валидации всех resource barriers. Исправления переходов проверены по коду, запуску, результатам SDK и снимкам; повторная полноценная D3D12 debug-layer проверка остаётся ограничением среды.
 
 ## Финальная проверка
 
@@ -87,6 +87,6 @@ Streamline 2.14.1.0; nvngx_dlss / dlssd / dlssg 310.9.1.0; XeSS SR libxess 2.0.2
 
 Результаты масштабирования: DLSS Quality — 853x480 → 1280x720, FSR spatial Quality — 853x480 → 1280x720, XeSS Quality — 753x424 → 1280x720. DLAA и XeSS AA — 1280x720 → 1280x720, соответствующий SDK active=1. Factory/queues DirectStorage активны и в запущенном движке; отдельный read-test подтвердил read_equal=1, error=0. GPU GDeflate и BypassIO реальными запросами в этой матрице не проверены. Во всех снимках frame_generation_integrated=0 и ray_reconstruction_integrated=0, что соответствует найденному состоянию кода.
 
-Таблица запусков: Diagnostics/technology-audit.csv. Детали и снимки: Diagnostics/Benchmarks/EditorBuild/audit_*. Журналы и тестовые ресурсы не помещаются рядом с exe. В корне EditorBuild и ReleaseBuild остался только MyEngine.exe.
+Таблица запусков: Diagnostics/technology-audit.csv. Детали и снимки: Diagnostics/Benchmarks/EditorBuild/audit_*. Журналы и тестовые ресурсы не помещаются рядом с exe. В корне EditorBuild и ReleaseBuild остался только Idontknow.exe.
 
 Release smoke: приложение достигло сообщения Initialize COMPLETED SUCCESSFULLY, оставалось работающим 15 секунд; в его модулях подтверждены d3d12.dll, dstoragecore.dll и PhysX.dll. После проверки остановлен только собственный тестовый процесс. Это startup smoke, а не нормальное завершение с exit 0 и не отдельная полная Release-графическая матрица. Лог: Diagnostics/technology-release-smoke.log.

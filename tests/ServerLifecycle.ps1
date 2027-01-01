@@ -11,6 +11,10 @@ $start.RedirectStandardOutput = $true
 $start.RedirectStandardError = $true
 $process = [System.Diagnostics.Process]::Start($start)
 try {
+    # A BOM sent by a UTF-8 console must not corrupt the first command.
+    $bom = [byte[]](0xEF, 0xBB, 0xBF)
+    $process.StandardInput.BaseStream.Write($bom, 0, $bom.Length)
+    $process.StandardInput.BaseStream.Flush()
     # Partial pipe input must not prevent the console reader from shutting down.
     $process.StandardInput.Write('sta')
     $process.StandardInput.Flush()
@@ -24,7 +28,7 @@ try {
     if ($process.ExitCode -ne 0 -or !$output.Contains('Server Status') -or !$output.Contains('Server stopped.')) {
         throw "Server lifecycle failed: $output $errors"
     }
-    Write-Output 'PASS: partial stdin, command queue, EOF, status and graceful shutdown'
+    Write-Output 'PASS: BOM and partial stdin, command queue, EOF, status and graceful shutdown'
 } finally {
     if (!$process.HasExited) { $process.Kill(); $process.WaitForExit() }
     $process.Dispose()
